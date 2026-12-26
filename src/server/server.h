@@ -52,6 +52,7 @@
 #include "namespace.h"
 #include "search/index_manager.h"
 #include "search/indexer.h"
+#include "server/cuckoo_compaction_manager.h"
 #include "server/redis_connection.h"
 #include "stats/log_collector.h"
 #include "stats/stats.h"
@@ -390,6 +391,7 @@ class Server {
   void ResetWatchedKeys(redis::Connection *conn);
   std::list<std::pair<std::string, uint32_t>> GetSlaveHostAndPort();
   Namespace *GetNamespace() { return &namespace_; }
+  CuckooCompactionManager *GetCuckooCompactionManager() { return cuckoo_compaction_mgr_.get(); }
 
   AuthResult AuthenticateUser(const std::string &user_password, std::string *ns);
 
@@ -477,6 +479,8 @@ class Server {
   std::shared_mutex wait_contexts_mu_;
 
   // threads
+  // Keep cuckoo_compaction_mgr_ declared before task_runner_ so task_runner_ is joined/destroyed first.
+  std::unique_ptr<CuckooCompactionManager> cuckoo_compaction_mgr_;
   std::shared_mutex works_concurrency_rw_lock_;
   std::thread cron_thread_;
   std::thread compaction_checker_thread_;

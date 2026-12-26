@@ -1487,7 +1487,8 @@ TEST_F(RedisCuckooFilterTest, DeleteSpansMultipleSubFilters) {
 
   stored_metadata = getMetadata(key_);
   EXPECT_EQ(stored_metadata.size, 0);
-  EXPECT_EQ(stored_metadata.n_filters, 3);
+  // Deleting the last live item collapses n_filters back to 1 in the same WriteBatch.
+  EXPECT_EQ(stored_metadata.n_filters, 1);
   EXPECT_EQ(stored_metadata.num_deleted_items, 2);
   s = readPage(makePageKey(key_, stored_metadata, 0, pageIndexForBucket(stored_metadata, oldest_bucket)), &page);
   EXPECT_TRUE(s.IsNotFound()) << s.ToString();

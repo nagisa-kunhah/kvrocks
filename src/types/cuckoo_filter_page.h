@@ -36,6 +36,10 @@ namespace redis {
 
 class CuckooPageCache {
  public:
+  // Conservative RocksDB WriteBatch framing overhead: base header + log data record, and per-entry Put/Delete framing.
+  static constexpr size_t kWriteBatchBaseOverhead = 32;
+  static constexpr size_t kWriteBatchRecordOverhead = 16;
+
   struct SlotMutation {
     uint8_t OldFingerprint() const { return old_fingerprint; }
 
@@ -47,6 +51,18 @@ class CuckooPageCache {
     bool page_was_dirty = false;
   };
 
+  static uint32_t GetBucketsPerPage(uint32_t page_size, uint8_t bucket_size);
+  static uint32_t GetPageIndex(uint32_t bucket_index, uint32_t buckets_per_page);
+  static uint32_t GetBucketOffset(uint32_t bucket_index, uint32_t buckets_per_page, uint8_t bucket_size);
+  static uint32_t GetExpectedPageSize(uint32_t page_index, uint32_t num_buckets, uint32_t buckets_per_page,
+                                      uint8_t bucket_size);
+  static std::string GetFilterPrefix(const Slice &ns_key, uint64_t version, bool slot_id_encoded,
+                                     uint16_t filter_index);
+  static std::string GetPageKey(const Slice &ns_key, uint64_t version, bool slot_id_encoded, uint16_t filter_index,
+                                uint32_t page_index);
+  static rocksdb::Status DecodePageKey(const Slice &encoded_key, bool slot_id_encoded, uint16_t *filter_index,
+                                       uint32_t *page_index);
+
   CuckooPageCache(engine::Storage *storage, engine::Context &ctx, const Slice &ns_key, bool slot_id_encoded,
                   uint64_t version, uint8_t bucket_size, uint32_t page_size);
 
@@ -55,6 +71,23 @@ class CuckooPageCache {
   ~CuckooPageCache() = default;
 
   uint8_t BucketSize() const { return bucket_size_; }
+  // Tracks key.size() + value.size() for cached/dirty page entries (excludes container/allocator/RocksDB overhead).
+  size_t CachedBytes() const { return cached_bytes_; }
+  size_t DirtyBytes() const { return dirty_bytes_; }
+  size_t DirtyPageCount() const { return dirty_page_count_; }
+  bool HasDirtyPages() const { return dirty_page_count_ > 0; }
+  size_t EstimatedWriteBatchBytes() const {
+    return dirty_page_count_ == 0
+               ? 0
+               : (kWriteBatchBaseOverhead + dirty_bytes_ + dirty_page_count_ * kWriteBatchRecordOverhead);
+  }
+  bool IsPageCached(const std::string &page_key) const;
+  bool IsPageDirty(const std::string &page_key) const;
+  rocksdb::Status GetBucketPageInfo(uint16_t filter_index, uint32_t num_buckets, uint32_t bucket_index,
+                                    std::string *page_key, size_t *page_entry_bytes, bool *is_cached,
+                                    bool *is_dirty) const;
+  rocksdb::Status LoadPageFromSlice(uint16_t filter_index, uint32_t num_buckets, uint32_t page_index,
+                                    const Slice &raw_value);
 
   rocksdb::Status PrefetchBuckets(uint16_t filter_index, uint32_t num_buckets, uint32_t bucket1_index,
                                   uint32_t bucket2_index);
@@ -67,9 +100,10 @@ class CuckooPageCache {
   rocksdb::Status SetBucketSlotWithUndo(uint16_t filter_index, uint32_t num_buckets, uint32_t bucket_index,
                                         uint32_t slot_idx, uint8_t fingerprint, SlotMutation *mutation);
   rocksdb::Status RestoreBucketSlot(const SlotMutation &mutation);
-  rocksdb::Status WriteBackDirtyPages(rocksdb::WriteBatchBase *batch);
+  rocksdb::Status WriteBackDirtyPages(rocksdb::WriteBatchBase *batch, size_t *deleted_pages = nullptr);
 
   void DiscardCleanPages();
+  void DiscardCleanPagesExcept(const std::string &keep_page_key);
   void DiscardCachedPages();
 
   // Counts how many slots in the bucket contain the given fingerprint.
@@ -79,10 +113,12 @@ class CuckooPageCache {
  private:
   struct PageEntry {
     std::string data;
+    size_t key_size = 0;
     bool exists = false;
     std::optional<std::list<std::string>::iterator> clean_list_iter;
 
     bool IsDirty() const { return !clean_list_iter.has_value(); }
+    size_t EntryBytes() const { return key_size + data.size(); }
   };
 
   struct BucketRef {
@@ -122,6 +158,9 @@ class CuckooPageCache {
   std::unordered_map<std::string, PageEntry> pages_;
   // Avoid rescanning dirty pages accumulated by earlier items in a bulk insertion.
   std::list<std::string> clean_page_keys_;
+  size_t cached_bytes_ = 0;
+  size_t dirty_bytes_ = 0;
+  size_t dirty_page_count_ = 0;
 };
 
 }  // namespace redis

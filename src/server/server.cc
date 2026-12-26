@@ -99,6 +99,9 @@ Server::Server(engine::Storage *storage, Config *config)
   // Init cluster
   cluster = std::make_unique<Cluster>(this, config_->binds, config_->port);
 
+  // Init background cuckoo filter compaction manager
+  cuckoo_compaction_mgr_ = std::make_unique<CuckooCompactionManager>(this, &task_runner_);
+
   // init shard pub/sub channels
   pubsub_shard_channels_.resize(config->cluster_enabled ? HASH_SLOTS_SIZE : 1);
 
@@ -260,6 +263,7 @@ void Server::Stop() {
     worker->Stop(0 /* immediately terminate  */);
   }
 
+  if (cuckoo_compaction_mgr_) cuckoo_compaction_mgr_->Stop();
   task_runner_.Cancel();
 }
 
@@ -309,6 +313,7 @@ Status Server::AddMaster(const std::string &host, uint32_t port, bool force_reco
     master_host_ = host;
     master_port_ = port;
     config_->SetMaster(host, port);
+    if (cuckoo_compaction_mgr_) cuckoo_compaction_mgr_->InvalidateAll();
   } else {
     replication_thread_ = nullptr;
   }
@@ -1001,6 +1006,10 @@ void Server::cron() {
       UnpauseConns();
     }
 
+    if (cuckoo_compaction_mgr_) {
+      cuckoo_compaction_mgr_->OnCronTick();
+    }
+
     recordInstantaneousMetrics();
   }
 }
@@ -1426,6 +1435,17 @@ Server::InfoEntries Server::GetStatsInfo() {
     entries.emplace_back("pubsub_patterns", pubsub_patterns_.size());
   }
 
+  if (cuckoo_compaction_mgr_) {
+    auto cf_stats = cuckoo_compaction_mgr_->GetStats();
+    entries.emplace_back("cuckoo_compaction_shrunk", cf_stats.shrunk);
+    entries.emplace_back("cuckoo_compaction_no_progress", cf_stats.no_progress);
+    entries.emplace_back("cuckoo_compaction_cancelled", cf_stats.cancelled);
+    entries.emplace_back("cuckoo_compaction_error", cf_stats.error);
+    entries.emplace_back("cuckoo_compaction_budget_exceeded", cf_stats.budget_exceeded);
+    entries.emplace_back("cuckoo_compaction_layers_shrunk", cf_stats.layers_shrunk);
+    entries.emplace_back("cuckoo_compaction_items_moved", cf_stats.items_moved);
+  }
+
   return entries;
 }
 
@@ -1645,6 +1665,7 @@ bool Server::PrepareRestoreDB() {
 
   // Stop task runner
   INFO("[server] Stopping the task runner and clear task queue...");
+  if (cuckoo_compaction_mgr_) cuckoo_compaction_mgr_->InvalidateAll();
   task_runner_.Cancel();
   if (auto s = task_runner_.Join(); !s) {
     WARN("[server] {}", s.Msg());

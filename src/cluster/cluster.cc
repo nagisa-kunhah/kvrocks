@@ -221,6 +221,9 @@ Status Cluster::SetClusterNodes(const std::string &nodes_str, int64_t version, b
   // Clear migrated and imported slot info
   migrated_slots_.clear();
   imported_slots_.clear();
+  if (srv_ != nullptr && srv_->GetCuckooCompactionManager() != nullptr) {
+    srv_->GetCuckooCompactionManager()->InvalidateAll();
+  }
 
   return Status::OK();
 }
@@ -933,7 +936,22 @@ Status Cluster::parseClusterNodes(const std::string &nodes_str, ClusterNodes *no
 }
 
 bool Cluster::IsWriteForbiddenSlot(int slot) const {
-  return srv_->slot_migrator->GetForbiddenSlotRange().Contains(slot);
+  return srv_ != nullptr && srv_->slot_migrator != nullptr &&
+         srv_->slot_migrator->GetForbiddenSlotRange().Contains(slot);
+}
+
+bool Cluster::IsSlotWritableByMyself(int slot) const {
+  if (!IsValidSlot(slot) || srv_ == nullptr || myself_ == nullptr || myself_->role != kClusterMaster ||
+      srv_->IsSlave()) {
+    return false;
+  }
+  if (IsWriteForbiddenSlot(slot)) {
+    return false;
+  }
+  if (myself_ == slots_nodes_[slot]) {
+    return migrated_slots_.count(slot) == 0;
+  }
+  return imported_slots_.count(slot) > 0;
 }
 
 Status Cluster::CanExecByMySelf(const redis::CommandAttributes *attributes, const std::vector<std::string> &cmd_tokens,
@@ -1054,6 +1072,9 @@ Status Cluster::Reset() {
   }
   migrated_slots_.clear();
   imported_slots_.clear();
+  if (srv_ != nullptr && srv_->GetCuckooCompactionManager() != nullptr) {
+    srv_->GetCuckooCompactionManager()->InvalidateAll();
+  }
 
   // The migrator's forbidden slot range persists past a successful migration
   // and is only harmless while slots_nodes_[slot] no longer points at us.

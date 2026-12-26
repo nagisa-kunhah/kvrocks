@@ -720,6 +720,14 @@ rocksdb::Status Storage::Write(engine::Context &ctx, const rocksdb::WriteOptions
   return writeToDB(ctx, options, updates);
 }
 
+size_t Storage::GetWriteBatchExtraLogDataBytes() const {
+  if (replid_.length() != kReplIdLength) return 0;
+  rocksdb::WriteBatch probe;
+  size_t empty_size = probe.GetDataSize();
+  probe.PutLogData(ServerLogData(kReplIdLog, replid_).Encode());
+  return probe.GetDataSize() - empty_size;
+}
+
 rocksdb::Status Storage::writeToDB(engine::Context &ctx, const rocksdb::WriteOptions &options,
                                    rocksdb::WriteBatch *updates) {
   // No point trying to commit an empty write batch: in fact this will fail on read-only DBs

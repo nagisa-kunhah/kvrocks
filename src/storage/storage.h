@@ -268,6 +268,8 @@ class Storage {
 
   [[nodiscard]] rocksdb::Status Write(engine::Context &ctx, const rocksdb::WriteOptions &options,
                                       rocksdb::WriteBatch *updates);
+  // Returns the exact extra bytes writeToDB appends to a non-empty WriteBatch (e.g., RSID replication LogData).
+  size_t GetWriteBatchExtraLogDataBytes() const;
   [[nodiscard]] rocksdb::Status Delete(engine::Context &ctx, const rocksdb::WriteOptions &options,
                                        rocksdb::ColumnFamilyHandle *cf_handle, const rocksdb::Slice &key);
   [[nodiscard]] rocksdb::Status DeleteRange(engine::Context &ctx, const rocksdb::WriteOptions &options,

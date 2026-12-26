@@ -157,6 +157,9 @@ class CommandFlushDB : public Commander {
     auto s = redis.FlushDB(ctx);
     WARN("DB keys in namespace: {} was flushed, addr: {}", conn->GetNamespace(), conn->GetAddr());
     if (s.ok()) {
+      if (auto *mgr = srv->GetCuckooCompactionManager()) {
+        mgr->InvalidateNamespace(conn->GetNamespace());
+      }
       *output = redis::RESP_OK;
       return Status::OK();
     }
@@ -179,6 +182,9 @@ class CommandFlushAll : public Commander {
 
     auto s = redis.FlushAll(ctx);
     if (s.ok()) {
+      if (auto *mgr = srv->GetCuckooCompactionManager()) {
+        mgr->InvalidateAll();
+      }
       WARN("All DB keys was flushed, addr: {}", conn->GetAddr());
       *output = redis::RESP_OK;
       return Status::OK();
