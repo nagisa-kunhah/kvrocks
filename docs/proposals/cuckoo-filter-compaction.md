@@ -158,11 +158,10 @@ sequenceDiagram
 
 ---
 
-## 5. Command & Metrics
+## 5. Command Interface & Observability
 
 - **`CF.COMPACT <key>`** (`write`, 2 args): returns `ERR Not found` if the key does not exist, `WRONGTYPE` on type mismatch, immediate `OK` if `n_filters <= 1`, or queues a high-priority compaction (skipping debounce and cooldown) and returns `OK` **asynchronously** (accepted, not yet finished).
-- **`CF.INFO`**: **unchanged** (keeps exact 8 RedisBloom fields).
-- **`INFO stats`**: adds 7 counters — `cuckoo_compaction_shrunk`, `cuckoo_compaction_no_progress`, `cuckoo_compaction_cancelled`, `cuckoo_compaction_error`, `cuckoo_compaction_budget_exceeded`, `cuckoo_compaction_layers_shrunk`, `cuckoo_compaction_items_moved`.
+- **`CF.INFO` and `INFO stats` stay unchanged**: `CF.INFO` preserves exact 8-field RedisBloom compatibility (successful shrinking is visible via `Number of filters`), and global `INFO stats` stays free of data-type-specific counters. Operational troubleshooting uses structured `INFO` / `WARN` logs, while internal stats and request tokens cover deterministic assertions on all terminal outcomes (including non-shrinking cases, which `CF.INFO` alone cannot distinguish) in C++ unit tests.
 
 ---
 
@@ -196,4 +195,4 @@ xychart-beta
 - **Targeted C++ tests** (`*Server*:*Cluster*:*Cuckoo*:*BatchExtractor*:*TaskRunner*`): **168/168 passed** (including 20 new compaction tests and an independent RSID WAL boundary test).
 - **Go integration tests**: `unit/type/bloom` (including `txn=yes/no`, concurrent `MULTI/EXEC`, TTL replication + `READONLY`, TTL `raw-key-value` slot migration), `unit/info`, and `unit/command` passed.
 - **Lint**: `clang-format`, `git diff --check`, `gofmt`, `go vet`, and `golangci-lint` (0 issues) passed (`clang-tidy` not installed locally).
-- **Sync note**: PR #1 currently implements the earlier self-chaining dispatch and will be simplified to the cron-paced single-in-flight model (with full test re-run) once this proposal is confirmed.
+- **Sync note**: PR #1 currently implements the earlier self-chaining dispatch and 7 `INFO stats` counters; once this proposal is confirmed, PR #1 will be simplified to the cron-paced single-in-flight model without `INFO stats` changes and re-tested.

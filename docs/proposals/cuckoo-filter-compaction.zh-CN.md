@@ -158,11 +158,10 @@ sequenceDiagram
 
 ---
 
-## 5. 命令与监控指标
+## 5. 命令接口与可观测性
 
 - **`CF.COMPACT <key>`**（写命令，2 个参数）：key 不存在返回 `ERR Not found`，类型不符返回 `WRONGTYPE`，`n_filters <= 1` 直接返回 `OK`；否则跳过防抖和冷却高优先级入队，**异步返回 `OK`**（表示已受理，不代表已跑完）。
-- **`CF.INFO`**：**保持不变**（继续严格返回 RedisBloom 的 8 个字段）。
-- **`INFO stats`**：新增 7 项计数 —— `cuckoo_compaction_shrunk`、`cuckoo_compaction_no_progress`、`cuckoo_compaction_cancelled`、`cuckoo_compaction_error`、`cuckoo_compaction_budget_exceeded`、`cuckoo_compaction_layers_shrunk`、`cuckoo_compaction_items_moved`。
+- **`CF.INFO` 与 `INFO stats` 均保持不变**：`CF.INFO` 严格维持 RedisBloom 的 8 个字段（缩容成功可通过其中的 `Number of filters` 观察）；`INFO stats` 保持全局指标简洁，不新增 Cuckoo Filter 私有计数。运维排查依赖结构化 `INFO` / `WARN` 日志；内部统计与请求 token 供 C++ 单元测试精确验证各类终态（未缩容场景单靠 `CF.INFO` 无法区分状态）。
 
 ---
 
@@ -196,4 +195,4 @@ xychart-beta
 - **C++ 定向单测**（`*Server*:*Cluster*:*Cuckoo*:*BatchExtractor*:*TaskRunner*`）：**168/168 通过**（含 20 个新增整理单测及独立 RSID WAL 边界回归）。
 - **Go 集成测试**：`unit/type/bloom`（含 `txn=yes/no`、并发 `MULTI/EXEC`、带 TTL 主从复制与 `READONLY`、带 TTL `raw-key-value` slot 迁移）、`unit/info`、`unit/command` 全部通过。
 - **代码格式与检查**：`clang-format`、`git diff --check`、`gofmt`、`go vet`、`golangci-lint`（0 issues）通过（本机未装 `clang-tidy` 未执行）。
-- **同步说明**：PR #1 当前分支代码采用的是旧版“回调自我续投”调度，待本方案确认后将同步简化为上述 `cron` 节拍单批次模型并重跑全套测试。
+- **同步说明**：PR #1 当前分支代码仍采用旧版“回调自我续投”调度并包含 7 项 `INFO stats` 计数，待本方案确认后将同步简化为 `cron` 节拍单批次模型、移除 `INFO stats` 改动并重跑全套测试。
