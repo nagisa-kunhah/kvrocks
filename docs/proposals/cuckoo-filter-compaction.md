@@ -7,7 +7,7 @@
 - **Problem**: `CF.DEL` already deletes all-zero RocksDB pages, but `metadata.n_filters` never decreases. As long as even a few fingerprints remain in the last sub-filter `F_{n-1}`, every negative lookup must still check every sub-filter in the chain.
 - **Solution**: Run background compaction in **small, bounded batches** that move fingerprints out of the last sub-filter into earlier sub-filters (`F_0 .. F_{n-2}`). Once the last sub-filter is confirmed empty, decrement `n_filters`. Also add an O(1) fast path when `CF.DEL` empties the whole filter, plus an async `CF.COMPACT <key>` command.
 - **No on-disk format change**: `CuckooChainMetadata` stays unchanged (no extra GC/cursor fields on disk). Every committed batch is an atomic RocksDB `WriteBatch`, so a crash at any point leaves the filter consistent.
-- **Measured impact**: On a 12 MiB 2-filter dataset (78% deleted), worst-case single lock-hold time drops from **37.7–122.6 ms** (processing the whole sub-filter in one lock) to **4.1–8.7 ms** (`P99 0.03–0.34 ms`), and allowing up to 8 cuckoo kick-out steps fixes the `0%` shrink rate seen under Kvrocks's default `bucket_size=2`.
+- **Measured impact** (on latest PR #1 commit `946b8b6`): On a 12 MiB 2-filter dataset (`78%` deleted, `~747K` entries in `F_1`), worst-case single lock-hold time drops from **962.7–1254.4 ms** (processing the whole sub-filter in one lock) to **1.0–3.8 ms** (`P99 0.36–0.76 ms`), and allowing up to 8 cuckoo kick-out steps overcomes the `494` blocked entries under default `bucket_size=2` to shrink `2->1`. On the real server with 100 ms `cron` pacing (`45K` live 3-filter DB, `3->2` in `52.3 s`), `384K` concurrent foreground requests completed with `0` errors and `45,000/45,000` live items preserved.
 
 ---
 
@@ -152,7 +152,7 @@ sequenceDiagram
 | Question | Choice | Rationale & Alternatives Considered |
 |---|---|---|
 | Add persistent GC/cursor fields to `CuckooChainMetadata`? | **No** | Each batch is already atomic and crash-safe on disk. After a restart, compaction simply scans whatever pages remain in the last sub-filter—no disk format migration or crash-recovery state machine. |
-| Direct insert only, or allow bounded kick-out? | **Direct + up to 8 kick-out steps** | Under default `bucket_size=2`, direct insert alone hit `0%` shrink rate on 2-filter benchmarks (getting stuck on just 10 of 86,301 entries). Allowing 8 kick-out steps added only 20 extra probes and shrank `2->1` / `3->1`. |
+| Direct insert only, or allow bounded kick-out? | **Direct + up to 8 kick-out steps** | Under default `bucket_size=2` on `XL_2M_2L_78del` (`747,050` tail items), direct insert alone gets stuck on `494` entries and fails to shrink (`2->2`); adding up to 8 kick-out steps empties `F_1` (`2->1`) with comparable per-batch `P99` lock hold. |
 | Change foreground `CF.ADD` to avoid writing to the last sub-filter? | **Not in v1** | Keeps `CF.ADD` untouched and simple. Concurrent writes landing on already-scanned pages between batches are safely detected by the in-lock prefix `Seek`; can be evaluated later if hot keys become a practical issue. |
 | Background scheduling model? (cron-paced dispatch vs. callback self-chaining vs. dedicated thread vs. running I/O inside `cron`) | **`Server::cron()` paced dispatch to `task_runner_` (max 1 `in_flight`)** | **Alternatives**: (1) **Callback self-chaining (earlier design)**: each batch immediately calls `TryPublish` for the next batch—faster completion, but tight-loops on lock acquisition when idle and adds recursive requeue/queue-full complexity; (2) **Dedicated background thread**: unjustified for a low-frequency feature and adds `Stop`/`Join`/`PrepareRestoreDB` lifecycle sync; (3) **Running RocksDB I/O directly inside `Server::cron()`**: disk stalls can delay `updateCachedTime()` and `CLIENT PAUSE`. Cron-paced single-in-flight dispatch adds zero threads, prevents re-entrancy, keeps `cron` non-blocking, and gives natural 100 ms pacing; the trade-off is longer wall time on very large filters. |
 
@@ -165,34 +165,48 @@ sequenceDiagram
 
 ---
 
-## 6. Benchmark Summary & Limitations
+## 6. Benchmark Summary & Limitations (PR #1 Commit `946b8b6`)
 
-Measured on a local prototype against `apache/kvrocks` `ca62fd99` (Release `-O3`, WAL enabled, 3 alternating rounds on identical cloned SST snapshots). Main large dataset: **`XL_2M_2L_78del`** (2 sub-filters, `12 MiB` logical bucket storage, `bucket_size=2`, `78%` deleted, `~86,301` entries in `F_1`):
+### 6.1 Per-Batch Lock-Hold Comparison (Linked Directly Against `946b8b6` `CuckooChain::CompactTailSlice`)
+
+Measured in Release `-O3` with WAL enabled across 3 rounds on identical cloned SST snapshots, verifying 100% live items (`missing = 0`) after every run. Large dataset: **`XL_2M_2L_78del`** (2 sub-filters, `12 MiB` logical bucket storage, `bucket_size=2`, `3,776,000` inserted, `78%` deleted → `830,720` live, `747,050` in `F_1`):
 
 ```mermaid
 xychart-beta
-    title "Worst-Case Single Lock-Hold Time (ms) on XL_2M_2L_78del (3 Rounds)"
-    x-axis ["warm:full", "warm:batch", "warm:kick8", "bc:full", "bc:batch", "bc:kick8", "cold:full", "cold:batch", "cold:kick8"]
-    y-axis "Max Lock-Hold (ms)" 0 --> 130
-    bar [39.51, 6.36, 6.53, 44.06, 6.98, 7.92, 122.64, 8.68, 7.19]
+    title "Worst-Case Single Lock-Hold (ms) on XL_2M_2L_78del (Commit 946b8b6, 3 Rounds)"
+    x-axis ["warm:full", "warm:direct", "warm:kick8", "bc:full", "bc:direct", "bc:kick8", "cold:full", "cold:direct", "cold:kick8"]
+    y-axis "Max Lock-Hold (ms)" 0 --> 1300
+    bar [1002.29, 1.54, 3.76, 1043.37, 1.68, 3.59, 1254.41, 2.50, 2.47]
 ```
 
-| Dataset & Cache | Mode | Result | Moved | KeyHold P99 | Max Lock-Hold (3 Rounds) | Total Time |
-|---|---|---|---:|---|---|---|
-| `XL_2M_2L` (`warm`) | `full_pass` vs `batched (direct)` | `2->2` vs `2->2` | 86,291 (same) | N/A vs `0.03–0.04 ms` | **37.7–39.5 ms** vs **4.2–6.4 ms** | 39 vs 111 ms |
-| `XL_2M_2L` (`warm`) | `batched + kick8` | **`shrunk (2->1)`** | 86,301 | `0.03–0.04 ms` | **4.1–6.5 ms** | 110–119 ms |
-| `XL_2M_2L` (`cold block cache`) | `full_pass` vs `batched + kick8` | `2->2` vs **`2->1`** | 86,291 vs 86,301 | N/A vs `0.04 ms` | **40.4–44.1 ms** vs **4.3–7.9 ms** | 43 vs 151 ms |
-| `XL_2M_2L` (`fadvise cold`) | `full_pass` vs `batched (direct)` | `2->2` vs `2->2` | 86,291 (same) | N/A vs `0.29–0.34 ms` | **102.6–122.6 ms** vs **5.1–8.7 ms** | 114 vs 360 ms |
-| `XL_2M_2L` (`fadvise cold`) | `batched + kick8` | **`shrunk (2->1)`** | 86,301 | `0.28–0.30 ms` | **5.2–7.2 ms** | 342–357 ms |
-| `L_256K_3L` (`warm`) | `full_pass` vs `batched + kick8` | `3->2` vs **`3->1`** | 124,200 vs 125,117 | N/A vs `0.08–0.10 ms` | **26.7–29.4 ms** vs **4.2–6.9 ms** | 40 vs 76 ms |
+| Dataset & Cache | Mode (Same-Build Budget Comparison) | Result | Batches | Moved | KeyHold P99 | Max Lock-Hold (3 Rounds) | Tight-Loop Engine Wall |
+|---|---|---|---:|---:|---|---|---|
+| `XL_2M_2L_78del` (`warm`) | `full_pass` (unbounded budget) | `no-progress (2->2)` | 1 | 746,556 | N/A | **974.54–1002.29 ms** | 974.5–1002.3 ms |
+| `XL_2M_2L_78del` (`warm`) | `default_direct` (kick=0) | `no-progress (2->2)` | 8,192 | 746,556 (same) | `0.42–0.43 ms` | **1.00–1.54 ms** | 1855.9–1867.4 ms |
+| `XL_2M_2L_78del` (`warm`) | `default_kick8` (prod defaults) | **`shrunk (2->1)`** | 8,192 | 747,050 | `0.36–0.48 ms` | **3.41–3.76 ms** | 1855.2–1936.9 ms |
+| `XL_2M_2L_78del` (`cold block cache`) | `full_pass` vs `default_kick8` | `2->2` vs **`2->1`** | 1 vs 8,192 | 746,556 vs 747,050 | N/A vs `0.48–0.51 ms` | **962.70–1043.37 ms** vs **3.46–3.59 ms** | 963–1043 vs 1912–2008 ms |
+| `XL_2M_2L_78del` (`fadvise cold`) | `full_pass` (unbounded budget) | `no-progress (2->2)` | 1 | 746,556 | N/A | **1072.99–1254.41 ms** | 1073.0–1254.4 ms |
+| `XL_2M_2L_78del` (`fadvise cold`) | `default_direct` (kick=0) | `no-progress (2->2)` | 8,204 | 746,556 (same) | `0.71–0.76 ms` | **2.29–2.50 ms** | 2312.0–2491.3 ms |
+| `XL_2M_2L_78del` (`fadvise cold`) | `default_kick8` (prod defaults) | **`shrunk (2->1)`** | 8,206 | 747,050 | `0.67–0.73 ms` | **2.24–2.47 ms** | 2243.4–2351.2 ms |
+| `L_256K_3L_78del` (3.5 MiB, `warm`) | `full_pass` vs `default_kick8` | `3->2` vs `3->2` | 2 vs 1,152 | 126,683 vs 126,809 | N/A vs `0.38–0.43 ms` | **107.21–124.18 ms** vs **0.53–1.14 ms** | 122–140 vs 244–249 ms |
+
+### 6.2 Real-Server End-to-End Test (`946b8b6`, Real 100 ms `Server::cron()` Cadence)
+
+Using the built `946b8b6` `kvrocks` server on identical cloned 3-filter post-delete DBs (`300,000` inserted, `85%` deleted → `45,000` live, `n_filters = 3`, `917,504 B` logical bucket size), running concurrent `CF.EXISTS`, unrelated `SET`, and `MULTI/EXEC` probes (`386,772` total samples, `0` errors):
+
+| Phase | Probe | Samples `N` | P50 | P95 | P99 | Max |
+|---|---|---:|---|---|---|---|
+| Same-build control (no compaction, 250 ms, `3->3`) | `CF.EXISTS` / `SET` / `MULTI/EXEC` | 939 / 1,277 / 185 | 0.26 / 0.19 / 0.26 ms | 0.34 / 0.26 / 0.37 ms | 0.40 / 0.31 / 0.43 ms | 0.56 / 0.49 / 0.49 ms |
+| During `CF.COMPACT` (`cron`-paced, `52.3 s`, `3->2`, logical size `917,504 -> 393,216 B`, `45,000/45,000` live verified) | `CF.EXISTS` | 166,626 | 0.249 ms | 0.476 ms | 1.040 ms | 65.306 ms |
+| Same run | `SET` (other key) | 185,143 | 0.227 ms | 0.414 ms | 0.964 ms | 13.789 ms |
+| Same run | `MULTI/EXEC` (WorkExcl) | 32,602 | 0.298 ms | 0.751 ms | 4.558 ms | 17.215 ms |
 
 **Known limitations**:
-1. `fadvise cold` ran on WSL2 (`mincore` confirmed `3115 -> 0` guest SST pages dropped), which does not control the host OS cache and is not true cold-disk I/O.
-2. **Short batches do not guarantee zero foreground latency spikes**: tight re-locking under `fadvise` still caused `34.8–68.5 ms` waits for exclusive locks in a contention harness, and an end-to-end warm-cache server test (`45K` live items, `3->2` in `91 ms`, `0` errors) saw one unattributed `~26 ms` spike during compaction.
-3. Under heavy continuous `CF.ADD` on the same key (every `5–20 ms`), compaction safely gives up (`no-progress`) instead of shrinking.
+1. `fadvise cold` ran on WSL2 (`mincore` verified `3117/3117 -> 0/3117` guest SST pages dropped), which does not control host OS cache and is not raw physical cold-disk I/O; the engine wall times in Table 6.1 exclude `100 ms` `cron` spacing.
+2. **Short batches do not guarantee zero foreground latency spikes**: Table 6.2 is a same-build warm-cache observation (not a cross-commit baseline comparison); across the `52.3 s` compaction window, `SET` / `MULTI/EXEC` / `CF.EXISTS` still saw single-request spikes up to `13.8 ms` / `17.2 ms` / `65.3 ms` (including OS scheduling, Go client, and RocksDB flush jitter).
+3. With `100 ms` `cron` pacing, larger filters take longer end-to-end (`52.3 s` for `3->2` on the 45K-live dataset above), and concurrent `CF.ADD` writes landing on already-scanned pages between batches cause the round to safely skip shrinking (`no-progress`).
 
-### Verification ([PR #1](https://github.com/nagisa-kunhah/kvrocks/pull/1))
-- **Targeted C++ tests** (`*Server*:*Cluster*:*Cuckoo*:*BatchExtractor*:*TaskRunner*`): **168/168 passed** (including 20 new compaction tests and an independent RSID WAL boundary test).
+### Verification ([PR #1](https://github.com/nagisa-kunhah/kvrocks/pull/1), Commit `946b8b6`)
+- **Targeted C++ tests** (`*Server*:*Cluster*:*Cuckoo*:*BatchExtractor*:*TaskRunner*`): **169/169 passed** (including 21 new compaction tests covering cron-paced single-`in_flight` dispatch and an independent RSID WAL boundary regression).
 - **Go integration tests**: `unit/type/bloom` (including `txn=yes/no`, concurrent `MULTI/EXEC`, TTL replication + `READONLY`, TTL `raw-key-value` slot migration), `unit/info`, and `unit/command` passed.
 - **Lint**: `clang-format`, `git diff --check`, `gofmt`, `go vet`, and `golangci-lint` (0 issues) passed (`clang-tidy` not installed locally).
-- **Sync note**: PR #1 currently implements the earlier self-chaining dispatch and 7 `INFO stats` counters; once this proposal is confirmed, PR #1 will be simplified to the cron-paced single-in-flight model without `INFO stats` changes and re-tested.
