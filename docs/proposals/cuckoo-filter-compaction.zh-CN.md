@@ -1,169 +1,172 @@
-# 提案：Cuckoo Filter 后台微切片压缩（`CF.DEL` 自动压缩与 `CF.COMPACT`）
+# 提案：Cuckoo Filter 后台整理与缩容（`CF.DEL` 自动触发与 `CF.COMPACT`）
 
 > **语言版本**：[English](./cuckoo-filter-compaction.md) | **简体中文**
-> **参考实现**：[PR #1（`feature/cf-del-compaction`）](https://github.com/nagisa-kunhah/kvrocks/pull/1) · **关联**：[apache/kvrocks#3567](https://github.com/apache/kvrocks/pull/3567)（[原提案](https://github.com/apache/kvrocks/pull/3567#issuecomment-5306198245)、[评审建议](https://github.com/apache/kvrocks/pull/3567#issuecomment-5313223777)）
+> **参考实现**：[PR #1（`feature/cf-del-compaction`）](https://github.com/nagisa-kunhah/kvrocks/pull/1) · **背景**：[apache/kvrocks#3567](https://github.com/apache/kvrocks/pull/3567)（[最初设想](https://github.com/apache/kvrocks/pull/3567#issuecomment-5306198245)、[社区讨论意见](https://github.com/apache/kvrocks/pull/3567#issuecomment-5313223777)）
 
-### TL;DR
-- **问题**：`CF.DEL` 已自动删除全零 RocksDB 页面，但 `metadata.n_filters` 从不回缩——只要尾层残留少量指纹，负向查询的读放大就会永久存在。
-- **方案**：通过**有界原子微切片**将尾层指纹向旧层搬迁（Direct 优先 + 8 步有界 Kick-Out），在同锁确认尾层彻底清空后原子执行 `n_filters--`；同时补齐 `CF.DEL` 删空 O(1) 快路径与异步 `CF.COMPACT <key>` 命令。
-- **零磁盘格式变更**：不在 `CuckooChainMetadata` 加持久化 GC/游标字段，每个已提交切片天然崩溃安全。
-- **实测效果**：12 MiB 两层过滤器（删 78%）上，单次持锁 Max 从 **37.7–122.6 ms**（整轮）降至 **4.1–8.7 ms**（`P99 0.03–0.34 ms`）；有界 Kick-Out 把默认 `bucket_size=2` 下的 `0%` 缩层率提升到成功完成 `2->1` / `3->1`。
+### 概述
+- **要解决的问题**：`CF.DEL` 已经会自动删除全零的 RocksDB 页面，但子过滤器数量 `metadata.n_filters` 永远不会减少。只要最后扩容出来的子过滤器里还剩一点点指纹，每次查不到的查询就得把所有子过滤器都查一遍。
+- **核心做法**：后台**分批小步搬迁**——把最后一个子过滤器 `F_{n-1}` 里的指纹搬回前面更早的子过滤器（`F_0 .. F_{n-2}`），确认最后一个子过滤器彻底清空后再把 `n_filters` 减 1。同时补充两个能力：元素全部删空时 `CF.DEL` 当场 O(1) 把 `n_filters` 置回 1；新增异步命令 `CF.COMPACT <key>` 供手动触发。
+- **不改磁盘格式**：不在 `CuckooChainMetadata` 里加任何持久化的 GC 或游标字段。每一批搬迁都在单个 RocksDB `WriteBatch` 里原子落盘，中途崩溃不会破坏数据。
+- **实测效果**：在 12 MiB、2 个子过滤器（删掉 78%）的测试集上，单次最长持锁时间从 **37.7–122.6 ms**（一次扫完整个子过滤器）降到 **4.1–8.7 ms**（`P99 0.03–0.34 ms`）；引入最多 8 步的 Cuckoo 踢出后，解决了默认 `bucket_size=2` 下仅靠直接找空位几乎无法缩减的问题（从 `0%` 提升到顺利完成 `2->1` / `3->1`）。
 
 ---
 
-## 1. 问题背景
+## 1. 背景与问题
 
-Kvrocks 的 `CuckooChain` 按子过滤器层 `F_0 .. F_{n-1}` 分页存储（Subkey 为 `[ns|key|ver|filter_idx(2B)|page_index(4B)]`）。虽然 `WriteBackDirtyPages` 已在写回时自动删除全零页，但**只要尾层 `F_{n-1}` 残留哪怕极少指纹，`n_filters` 就无法回缩**，导致所有负向 `CF.EXISTS` / `CF.MEXISTS` / `CF.ADDNX` / `CF.COUNT` / `CF.DEL` 持续多做尾层点查。
+Kvrocks 的 Cuckoo Filter（`CuckooChain`）由一组按扩容顺序排列的子过滤器 `F_0, F_1, ..., F_{n-1}` 组成，数据按页存在 RocksDB 子键里（`[ns|key|version|filter_idx(2B)|page_index(4B)]`）。每次装满时，Kvrocks 就在末尾追加一个更大的子过滤器并把 `metadata.n_filters` 加 1。
+
+大量执行 `CF.DEL` 后，`WriteBackDirtyPages` 已经会删掉变成全零的页面，但**只要最后一个子过滤器 `F_{n-1}` 里还残留少量指纹，`n_filters` 就一直降不下来**，导致所有查不到的 `CF.EXISTS`、`CF.MEXISTS`、`CF.ADDNX`、`CF.COUNT`、`CF.DEL` 都得多查无用的子过滤器。
 
 ```mermaid
 flowchart LR
   subgraph Before["大量 CF.DEL 之后"]
     direction TB
-    B0["F0 (64K) - 负载 22%"] --> B1["F1 (128K) - 负载 18%"] --> B2["F2 (256K) - 负载 3%<br/>卡住 n_filters 无法回缩"]
+    B0["F0 (64K) - 占用 22%"] --> B1["F1 (128K) - 占用 18%"] --> B2["F2 (256K) - 占用 3%<br/>还有残留指纹，n_filters 仍是 3"]
   end
-  subgraph After["微切片压缩之后"]
+  subgraph After["后台整理之后"]
     direction TB
-    A0["F0 (64K) - 负载 35%"] --> A1["F1 (128K) - 负载 24%"] -.-> A2["F2 已回收<br/>空页删光且 n_filters--"]
+    A0["F0 (64K) - 占用 35%"] --> A1["F1 (128K) - 占用 24%"] -.-> A2["F2 已清空并移除<br/>空页删光，n_filters 降为 2"]
   end
-  Before -- "微切片向下搬迁" --> After
+  Before -- "把 F2 的指纹分批搬回 F0 / F1" --> After
 ```
 
 ---
 
-## 2. 数学原理：为何向下搬迁严格保真
+## 2. 为什么能把指纹直接搬回前面的子过滤器？
 
-Kvrocks 保证每层桶数 $N_k$ 为 2 的幂且 `expansion` 为 `0` 或 2 的幂，因此对任意旧层 $0 \le i \lt n$ 恒有 **$N_i \le N_n$ 且 $N_i \mid N_n$**。
+Cuckoo Filter 里只存了 8-bit 指纹 `fp`，没有原值和 64-bit 哈希。之所以仍能把最后一个子过滤器 $F_n$ 里的指纹准确搬到前面某个子过滤器 $F_i$（ $0 \le i \lt n$ ），是因为 Kvrocks 规定每个子过滤器的桶数 $N_k$ 都是 2 的幂，且扩容倍数 `expansion` 为 `0` 或 2 的幂，因此恒有 **$N_i \le N_n$ 且 $N_i \mid N_n$**。
 
-对于尾层 $F_n$ 中位于桶 $b_n$ 的任意非零指纹 `fp`（无论 $b_n$ 当初是主桶还是备选桶），其在目标层 $F_i$ 的候选桶为：
+对于 $F_n$ 中第 $b_n$ 号桶里的非零指纹 `fp`（不管 $b_n$ 当初是它的主桶还是踢出后的备选桶），它在前面子过滤器 $F_i$ 里的两个合法桶位置就是：
 
 $$b_{1,i} = b_n \bmod N_i, \qquad b_{2,i} = \bigl(b_{1,i} \oplus (fp \times \text{0x5bd1e995})\bigr) \bmod N_i$$
 
-由于按位异或与 2 的幂低位截断满足交换律，集合 $\lbrace b_{1,i}, b_{2,i} \rbrace$ 与用原始 64-bit 哈希直接算出的候选桶**按位完全一致**：
+因为异或（XOR）和“取低位（ $\bmod\ 2^k$ ）”顺序可以互换，算出来的两个桶 $\lbrace b_{1,i}, b_{2,i} \rbrace$ 与当初用原始 64-bit 哈希在 $F_i$ 里算出的两个桶**完全一致**：
 
 ```text
-示例：N_n = 16 (4 bit), N_i = 4 (2 bit), h1 = ...1011 (11), mix(fp) = ...0110 (6)
-  源在主桶：  b_n = 1011₂ -> b1_i = 11₂ (3), b2_i = 11₂^10₂ = 01₂ (1)  => {3, 1}
-  源在备选桶：b_n = 1101₂ -> b1_i = 01₂ (1), b2_i = 01₂^10₂ = 11₂ (3)  => {1, 3}（完全一致！）
+举例：F_n 有 16 个桶（4 bit），F_i 有 4 个桶（2 bit），原始哈希低位 h1 = ...1011 (11)，mix(fp) = ...0110 (6)
+  fp 在主桶里：  b_n = 1011₂ -> b1_i = 11₂ (3), b2_i = 11₂^10₂ = 01₂ (1)  => {3, 1}
+  fp 在备选桶里：b_n = 1101₂ -> b1_i = 01₂ (1), b2_i = 01₂^10₂ = 11₂ (3)  => {1, 3}（一模一样！）
 ```
 
-**三条硬约束**：
-1. **只能向下搬迁**（ $N_{\text{target}} \le N_{\text{source}}$ ）：小层丢失了高位哈希，严禁反向搬到大层。
-2. **逐槽搬迁、不去重**：重复指纹 1:1 搬迁，保证 `CF.COUNT` 与逐次 `CF.DEL` 语义完全不变。
-3. **单片原子提交**：目标写入与源槽清零（含全零页自动 `Delete`）在同一个 RocksDB `WriteBatch` 内提交。
+**由此必须遵守三条规则**：
+1. **只能搬到桶数相等或更小的子过滤器**（ $N_{\text{target}} \le N_{\text{source}}$ ）：桶数更小的子过滤器已经丢掉了高位哈希，没法反推出更大子过滤器里的桶号，因此不能反向搬迁。
+2. **重复指纹按槽位 1:1 搬迁、不去重**：哪怕前面子过滤器里已经有一个相同的 `fp`，也要再放一份进去，这样 `CF.COUNT` 和连续 `CF.DEL` 的次数才不会变。
+3. **每一批原子提交**：把指纹写入前面的子过滤器、同时清掉最后一个子过滤器里的原槽位（整页全零时自动删除该页），都放在同一个 RocksDB `WriteBatch` 里提交。
 
 ---
 
-## 3. 核心设计
+## 3. 核心实现方案
 
-### 3.1 微切片搬迁算法（`CuckooChain::CompactTailSlice`）
+### 3.1 分批搬迁流程（`CuckooChain::CompactTailSlice`）
 
-- **`CF.DEL` O(1) 删空快路径**：`size: 1 -> 0` 时在同批 `WriteBatch` 内直接把 `n_filters` 置回 `1`（保留 `num_deleted_items`、`version` 与 TTL）。
-- **Source-Outer + Direct 优先 + 有界 Kick-Out**：逐槽扫描尾层，先在 `F_0 .. F_{n-2}` 尝试 Direct Insert；全部卡住时再对目标层做最多 `max_kick_steps = 8` 步有界踢出（失败或触上限完整回滚）；仍无法搬迁则 Fail-Fast 结束本轮并进入冷却。
-- **软硬两层预算**：
-  - *软让出提示*（`1024` 槽 / `4` 源页 / `1024` 探测 / `2 ms`）：协作式暂停点；允许第 1 个槽位突破软预算以保证前向推进。
-  - *硬字节上限*（`256 KiB` 缓存页 / `64 KiB` 脏页 / `128 KiB` `WriteBatch`，显式计入 `use-rsid-psync=yes` 时 `Storage::writeToDB` 追加的 RSID `LogData`）：绝不突破；单槽超限直接返回 `kBudgetExceeded`，防止 OOM 或死循环重试。
+- **删空时 O(1) 直接缩容**：当某次 `CF.DEL` 把 `size` 从 `1` 减到 `0` 时，所有数据页都已经清空，直接在同一笔 `WriteBatch` 里把 `n_filters` 置回 `1`（保留 `num_deleted_items`、`version` 和 TTL），无需启动后台任务。
+- **单趟扫描 + 先找空位、再有限步踢出**：按顺序扫描最后一个子过滤器的每个非零槽位，先在前面所有子过滤器 `F_0 .. F_{n-2}` 的候选桶里找空位直接放；如果全都满了，就在目标子过滤器里做最多 `8` 步标准 Cuckoo 踢出（踢不动或超出内存上限时把这一步的试探改动全部回滚）。只要遇到一个实在放不进去的指纹，就立刻结束本轮——因为最后一个子过滤器已经不可能被搬空，继续扫下去也减不了 `n_filters`。
+- **每批工作量与内存双上限**：
+  - *暂停阈值*（处理 `1024` 个槽位、扫描 `4` 个源页、探测 `1024` 次桶，或运行满 `2 ms`）：达到后（至少推进 1 个槽位）就先落盘、把扫描位置 `(page, slot)` 记在内存里并释放锁，把执行权让给前台请求。
+  - *内存与批次硬上限*（缓存页 `256 KiB`、脏页 `64 KiB`、`WriteBatch` 总大小 `128 KiB`，已计入开启 `use-rsid-psync=yes` 时 `Storage::writeToDB` 追加的复制 ID 记录）：绝不突破；即使第 1 个槽位就超限，也直接中止本轮（`kBudgetExceeded`），防止 OOM。
 
 ```mermaid
 flowchart LR
-  S["按内存游标续扫<br/>(tail_idx, page, slot)"] --> D["Direct Insert<br/>探测 F_0 .. F_{n-2}"]
-  D -- "命中空槽" --> M["1:1 搬迁并清零源槽"]
-  D -- "全层无空位" --> K["有界 Kick-Out<br/>(<=8 步，支持回滚)"]
-  K -- "成功落位" --> M
-  K -- "失败" --> FF["回滚并 Fail-Fast<br/>(kNoProgress -> 冷却)"]
-  M --> B{"触及软预算<br/>或硬字节上限？"}
-  B -- "否（继续）" --> D
-  B -- "是" --> Y["提交 WriteBatch<br/>推进游标并让出"]
-  B -- "扫至尾层末尾" --> Shrink["两阶段安全缩层<br/>(见 3.2 节)"]
+  S["从内存记录的位置继续扫<br/>(filter_idx, page, slot)"] --> D["在前面的子过滤器 F_0 .. F_{n-2}<br/>直接找空位插入"]
+  D -- "有空位" --> M["写入目标并清掉原槽位"]
+  D -- "全都满了" --> K["在目标子过滤器内做最多 8 步<br/>Cuckoo 踢出（失败则回滚）"]
+  K -- "腾出空位" --> M
+  K -- "还是放不下" --> FF["回滚并立刻结束本轮<br/>（进入冷却期）"]
+  M --> B{"达到暂停阈值<br/>或内存硬上限？"}
+  B -- "没有（继续扫）" --> D
+  B -- "达到了" --> Y["提交 WriteBatch<br/>记住位置并释放锁"]
+  B -- "扫到最后一个子过滤器末尾" --> Shrink["确认全空并减 n_filters<br/>（见 3.2 节）"]
 ```
 
-### 3.2 锁顺序、两阶段安全缩层与一致读视图
+### 3.2 加锁顺序、安全减少 `n_filters` 与并发读一致性
 
 ```mermaid
 sequenceDiagram
   autonumber
   participant TR as Server::task_runner_
   participant Mgr as CuckooCompactionManager
-  participant L as Server / Storage 锁层
+  participant L as Server / Storage 锁
   participant RDB as RocksDB
 
-  TR->>Mgr: runSlice(weak_state, task_id, gen)
-  Mgr->>L: ReadLockGuard -> WorkConcurrencyGuard
-  Note over Mgr,L: 持锁后复核：gen 有效、!closing/loading/slave/dbsize、<br/>cluster slot 归属且不在 forbidden_slot_range_
-  Mgr->>L: Key LockGuard(ns_key)
-  Mgr->>RDB: 全新 Context + 校验 metadata (version, tail_idx)
-  Mgr->>RDB: Write 1：提交脏目标/源页及全零页删除
-  opt 扫完尾层且无阻断槽位
-    Mgr->>RDB: RefreshLatestSnapshot() + 新 Iterator 前缀 Seek(tail_idx)
-    alt 尾层前缀彻底为空
-      Mgr->>RDB: Write 2：metadata.n_filters-- (若仍 >1 可继续连锁缩层)
-    else 并发 CF.ADD 写回更早尾层页
-      Note over Mgr: 安全放弃缩层 (kNoProgress)
+  TR->>Mgr: 执行一批搬迁
+  Mgr->>L: 1. DB 读锁 -> 2. WorkConcurrencyGuard
+  Note over Mgr,L: 拿到锁后再复核：任务未失效、非关闭/加载/从库/超容量，<br/>集群模式下 slot 仍归属本节点且未在迁出
+  Mgr->>L: 3. Key 锁 (ns_key)
+  Mgr->>RDB: 创建新读上下文，核对 metadata（version、n_filters 未变）
+  Mgr->>RDB: 写入 1：提交搬迁后的页面并删除全零页
+  opt 已扫完最后一个子过滤器且没有卡住的指纹
+    Mgr->>RDB: 刷新快照 + 对最后一个子过滤器做一次前缀 Seek
+    alt 确认没有任何残留页面
+      Mgr->>RDB: 写入 2：metadata.n_filters 减 1（若仍 > 1 继续处理新的最后一个）
+    else 期间并发 CF.ADD 又写入了前面的页
+      Note over Mgr: 放弃减 n_filters，安全结束本轮
     end
   end
-  Mgr->>L: 逆序解锁 (key -> work -> db)
-  opt kInProgress
-    Mgr->>TR: 非阻塞 TryPublish(下一片) [队满 -> 回落 cron 重试]
+  Mgr->>L: 按逆序解锁（Key 锁 -> Work 锁 -> DB 锁）
+  opt 还有剩余页面没扫完
+    Mgr->>TR: 非阻塞 TryPublish(下一批) [队列满就留给 cron 重试]
   end
 ```
 
-- **为何同锁内做两阶段写入？** 两片间隙中并发 `CF.ADD` 可能写回尾层游标之前的页。先提交 Write 1 删空本片尾页，**不释放三把锁**直接刷新快照并做一次前缀 `Seek(prefix(tail_idx))`，即可 100% 确认尾层为空后再提交 `n_filters--`（Write 2）。即使两笔写之间崩溃也完全一致，仅多留一层空尾待下次收回。
-- **一致读快照（`txn-context-enabled=no`）**：不钉 snapshot 时，`CF.COUNT` / `CF.MEXISTS` / `CF.EXISTS` 可能在跨层搬迁间先读 `F_0` 再读 `F_1` 导致漏计。现已为两者钉住单次 RocksDB snapshot（保留 `MULTI/EXEC` 事务写叠加）。只读命令仍不拿 key 锁，但持有 `WorkConcurrencyGuard` 共享锁。
-- **TTL 与复制兼容**：Write 1 / Write 2 均写入空参数 `WriteBatchLogData(kRedisCuckooFilter)`，规避带 TTL 时 `WriteBatchExtractor` 的 `ParseInt` 报错，同时完整兼容主从物理复制与 `raw-key-value` cluster slot 迁移。
+- **每批按固定顺序获取三把锁**：先拿 DB 读锁（`storage->ReadLockGuard()`，防止数据库被关闭或重置），再拿 `WorkConcurrencyGuard`（与 `MULTI/EXEC`、`FLUSHDB`、slot 切换等独占操作互斥），最后拿当前 key 锁（`LockGuard(ns_key)`，串行化同一 key 的并发写），解锁按逆序释放。
+- **为什么要分两次写，中间还要再查一次？** 在前后两批的间隙里，前台 `CF.ADD` 可能把新元素写进了刚刚扫过的页。所以必须先落盘删掉本批清空的页（写入 1），**继续持有 DB 读锁、`WorkConcurrencyGuard` 和当前 key 锁不放**，刷新快照并做一次前缀 `Seek`，确认最后一个子过滤器确实一页不剩，才执行 `n_filters--`（写入 2）。就算两次写之间进程崩溃也完全安全，只是多留了一个空的子过滤器，下次整理再做一次 `Seek` 就能删掉。
+- **避免搬迁期间查漏**：默认 `txn-context-enabled=no` 时，`CF.COUNT`、`CF.MEXISTS` 和 `CF.EXISTS` 原先逐个查子过滤器时没有共用同一份 RocksDB 快照，如果刚查完 `F_0` 后台就把指纹从 `F_1` 搬到了 `F_0`，接着查 `F_1` 就会漏掉。现在这三个读操作在一次调用内共用同一份快照（同时保留 `MULTI/EXEC` 事务内未提交写的可见性）。只读命令依然不拿 key 锁，但仍需持有 `WorkConcurrencyGuard` 共享锁。
+- **兼容 TTL 复制与集群迁移**：后台整理的两笔写都使用空参数的 `WriteBatchLogData(kRedisCuckooFilter)`，既不会让带 TTL 的 key 在 `WriteBatchExtractor` 里解析失败，也保证了主从物理复制与 `raw-key-value` 集群 slot 迁移正常工作。
 
-### 3.3 后台调度器（`CuckooCompactionManager`）
+### 3.3 后台调度与取消机制（`CuckooCompactionManager`）
 
-- **自动触发与合并**：`CF.DEL` 后若 `!IsSlave() && n_filters > 1`，且满足 `size <= 0.95 * 旧层总槽位` 或刚删空一张尾层页即注册；采用 **500 ms 固定窗口合并**（待处理表上限 `4096` key），失败后进入 **5s..60s 指数冷却** + `>= 64` 次新增删除门槛（冷却 LRU 上限 `8192` 条）。
-- **防自锁续片**：复用 `Server::task_runner_`（单 worker 有界队列），续片全程用非阻塞 **`TryPublish`**；队满时携游标放回 `pending` 由 `Server::cron()` 重试。
-- **隔离失效**：`FLUSHDB` 仅失效当前 namespace，`FLUSHALL` / `REPLICAOF` / `Restore` / `Cluster::Reset` / `Stop` 全局递增 generation，**绝不清空共享 `task_runner_` 队列**。
+- **自动触发与冷却**：主节点执行 `CF.DEL` 后，若 `n_filters > 1` 且满足 `当前元素数 <= 0.95 * 前面所有子过滤器总容量`，或者刚刚删空了最后一个子过滤器的一页，就登记整理任务。**500 ms** 内的多次删除合并成一次触发（待处理上限 `4096` 个 key）；如果一轮没能缩减，则进入退避冷却（`5s` 起步、最高 `60s`，且需再新增至少 `64` 次删除才重试，冷却表 LRU 上限 `8192` 条）。
+- **不卡死工作线程**：复用 `Server::task_runner_`（单线程有界队列），提交下一批一律用非阻塞的 **`TryPublish`**；队列满时把进度放回待处理表，等 `Server::cron()` 定时再投递，杜绝单线程自己阻塞自己。
+- **精准取消**：`FLUSHDB` 只取消对应 namespace 下的整理任务；`FLUSHALL`、`REPLICAOF`、`Restore`、`Cluster::Reset`、`Server::Stop` 会递增全局版本号让旧任务自动退出，**绝不清空共享的 `task_runner_` 队列**（不影响 `BGSAVE`、`COMPACT`、`DBSIZE SCAN`）。
 
 ---
 
 ## 4. 关键设计取舍
 
-| 问题 | 决策 | 核心理由 |
+| 问题 | 结论 | 原因 |
 |---|---|---|
-| 是否在 `CuckooChainMetadata` 加持久化 GC/游标字段？ | **不加** | 每片原子 `WriteBatch` 已保证已提交进度崩溃安全；重启后重新扫描剩余持久化尾页即可，零格式迁移与恢复状态机。 |
-| 纯 Direct 还是引入有界 Kick-Out？ | **Direct + 8 步 Kick-Out** | 默认 `bucket_size=2` 下纯 Direct 在 2 层 20–50% 负载缩层率为 `0%`（86,301 项仅卡 10 项）；8 步踢出仅多 20 次探测即实现 `2->1` / `3->1`。 |
-| 是否改造前台 `CF.ADD` 绕开尾层？ | **v1 不改** | 避免与前台写热路径耦合；并发新写由锁内前缀 `Seek` 安全拦截，后续若热 key 成为痛点再独立评估。 |
-| 独立线程还是复用 `Server::task_runner_`？ | **复用 + `TryPublish`** | 零额外常驻线程成本；best-effort 调度且彻底避免单 worker 队满自锁。 |
+| 要不要在 `CuckooChainMetadata` 里加持久化 GC/游标字段？ | **不加** | 每批 `WriteBatch` 本身就是原子且崩溃安全的；进程重启后从磁盘剩下的页面重扫即可，省去磁盘格式升级和恢复状态机。 |
+| 只找空位直接插，还是允许有限步踢出？ | **先找空位 + 最多 8 步踢出** | 默认 `bucket_size=2` 下只找空位在 2 层测试集里缩容率为 `0%`（86,301 项里卡住 10 项就失败）；加上 8 步踢出仅多 20 次探测就完成了 `2->1` / `3->1`。 |
+| 要不要改前台 `CF.ADD`，让新数据别再写进最后一个子过滤器？ | **第一版不改** | 不侵入 `CF.ADD` 热路径，保持实现简单；并发新写入会被锁内前缀 `Seek` 安全拦住，后续如果高频热 key 成为痛点再单独优化。 |
+| 新开后台线程还是复用 `Server::task_runner_`？ | **复用 + `TryPublish`** | 不增加常驻线程开销，同时靠非阻塞提交避免队列满时自锁。 |
 
 ---
 
-## 5. 命令与可观测性
+## 5. 命令与监控指标
 
-- **`CF.COMPACT <key>`**（`write`，2 参数）：不存在返回 `ERR Not found`，类型错误返回 `WRONGTYPE`，`n_filters <= 1` 直接 `OK`；否则跳过防抖与冷却高优入队并**异步返回 `OK`**（表示已受理，非已完成）。
-- **`CF.INFO`**：**保持不变**（严格 8 字段 RedisBloom 兼容）。
+- **`CF.COMPACT <key>`**（写命令，2 个参数）：key 不存在返回 `ERR Not found`，类型不符返回 `WRONGTYPE`，`n_filters <= 1` 直接返回 `OK`；否则跳过防抖和冷却高优先级入队，**异步返回 `OK`**（表示已受理，不代表已跑完）。
+- **`CF.INFO`**：**保持不变**（继续严格返回 RedisBloom 的 8 个字段）。
 - **`INFO stats`**：新增 7 项计数 —— `cuckoo_compaction_shrunk`、`cuckoo_compaction_no_progress`、`cuckoo_compaction_cancelled`、`cuckoo_compaction_error`、`cuckoo_compaction_budget_exceeded`、`cuckoo_compaction_layers_shrunk`、`cuckoo_compaction_items_moved`。
 
 ---
 
-## 6. 实测数据与客观边界
+## 6. 实测数据与已知局限
 
-基于 `apache/kvrocks` `ca62fd99`（Release `-O3`、WAL 开启、3 轮交替复用同源 SST 快照）的原型核验数据，核心大表为 **`XL_2M_2L_78del`**（2 层、`12 MiB` 逻辑桶容量、`bucket_size=2`、删 `78%`、尾层约 `86,301` 项）：
+基于 `apache/kvrocks` `ca62fd99`（Release `-O3`、开启 WAL、3 轮交替复用同一份克隆 SST 快照）的原型实测。核心大数据集为 **`XL_2M_2L_78del`**（2 个子过滤器、`12 MiB` 逻辑桶容量、`bucket_size=2`、已删 `78%`、最后一个子过滤器约 `86,301` 项）：
 
 ```mermaid
 xychart-beta
-    title "XL_2M_2L_78del 单次持锁 Max 对比 (ms, 3轮最坏值)"
-    x-axis ["warm:full", "warm:slice", "warm:kick8", "bc:full", "bc:slice", "bc:kick8", "cold:full", "cold:slice", "cold:kick8"]
-    y-axis "Max Lock-Hold (ms)" 0 --> 130
+    title "XL_2M_2L_78del 单次最长持锁时间对比 (ms, 3轮最坏值)"
+    x-axis ["warm:整轮", "warm:分批", "warm:分批+踢8", "清BC:整轮", "清BC:分批", "清BC:分批+踢8", "冷页:整轮", "冷页:分批", "冷页:分批+踢8"]
+    y-axis "单次最长持锁 (ms)" 0 --> 130
     bar [39.51, 6.36, 6.53, 44.06, 6.98, 7.92, 122.64, 8.68, 7.19]
 ```
 
-| 数据集与缓存 | 对比模式 | 终态 | 搬迁项数 | KeyHold P99 | 单次持锁 Max（3 轮） | 总耗时 |
+| 数据集与缓存状态 | 对比方式 | 结果 | 搬迁项数 | 单批持锁 P99 | 单次最长持锁（3 轮） | 总耗时 |
 |---|---|---|---:|---|---|---|
-| `XL_2M_2L` (`warm`) | `full_pass` vs `sliced_nofailfast` | `2->2` vs `2->2` | 86,291（同量） | N/A vs `0.03–0.04 ms` | **37.7–39.5 ms** vs **4.2–6.4 ms** | 39 vs 111 ms |
-| `XL_2M_2L` (`warm`) | `sliced_kick8` | **`shrunk (2->1)`** | 86,301 | `0.03–0.04 ms` | **4.1–6.5 ms** | 110–119 ms |
-| `XL_2M_2L` (`cold_bc`) | `full_pass` vs `sliced_kick8` | `2->2` vs **`2->1`** | 86,291 vs 86,301 | N/A vs `0.04 ms` | **40.4–44.1 ms** vs **4.3–7.9 ms** | 43 vs 151 ms |
-| `XL_2M_2L` (`fadvise`) | `full_pass` vs `sliced_nofailfast` | `2->2` vs `2->2` | 86,291（同量） | N/A vs `0.29–0.34 ms` | **102.6–122.6 ms** vs **5.1–8.7 ms** | 114 vs 360 ms |
-| `XL_2M_2L` (`fadvise`) | `sliced_kick8` | **`shrunk (2->1)`** | 86,301 | `0.28–0.30 ms` | **5.2–7.2 ms** | 342–357 ms |
-| `L_256K_3L` (`warm`) | `full_pass` vs `sliced_kick8` | `3->2` vs **`3->1`** | 124,200 vs 125,117 | N/A vs `0.08–0.10 ms` | **26.7–29.4 ms** vs **4.2–6.9 ms** | 40 vs 76 ms |
+| `XL_2M_2L`（热缓存） | 整轮 vs 分批（仅直接插） | `2->2` vs `2->2` | 86,291（同工作量） | N/A vs `0.03–0.04 ms` | **37.7–39.5 ms** vs **4.2–6.4 ms** | 39 vs 111 ms |
+| `XL_2M_2L`（热缓存） | 分批 + 8 步踢出 | **`缩容 (2->1)`** | 86,301 | `0.03–0.04 ms` | **4.1–6.5 ms** | 110–119 ms |
+| `XL_2M_2L`（清 Block Cache） | 整轮 vs 分批 + 8 步踢出 | `2->2` vs **`2->1`** | 86,291 vs 86,301 | N/A vs `0.04 ms` | **40.4–44.1 ms** vs **4.3–7.9 ms** | 43 vs 151 ms |
+| `XL_2M_2L`（清缓存 + `fadvise`） | 整轮 vs 分批（仅直接插） | `2->2` vs `2->2` | 86,291（同工作量） | N/A vs `0.29–0.34 ms` | **102.6–122.6 ms** vs **5.1–8.7 ms** | 114 vs 360 ms |
+| `XL_2M_2L`（清缓存 + `fadvise`） | 分批 + 8 步踢出 | **`缩容 (2->1)`** | 86,301 | `0.28–0.30 ms` | **5.2–7.2 ms** | 342–357 ms |
+| `L_256K_3L`（热缓存） | 整轮 vs 分批 + 8 步踢出 | `3->2` vs **`3->1`** | 124,200 vs 125,117 | N/A vs `0.08–0.10 ms` | **26.7–29.4 ms** vs **4.2–6.9 ms** | 40 vs 76 ms |
 
-**客观边界**：
-1. `fadvise` 运行在 WSL2（`mincore` 核验 guest SST 驻留页 `3115 -> 0`），不控制宿主机缓存，不等同于真实冷盘 I/O。
-2. **单片短持锁 ≠ 绝对零尾延迟**：`fadvise` 下紧循环重抢锁的独占代理仍见 `34.8–68.5 ms` 等待；真实 Server warm-cache smoke（`45K` 存活、`3->2` 耗时 `91 ms`、`0` 错误）中也观测到一次未归因的约 `26 ms` 探针尖刺。
-3. 持续高频并发 `CF.ADD`（同 key `5–20 ms` 间隔）会安全退化为 `no-progress`。
+**已知局限**：
+1. `fadvise` 测试运行在 WSL2 上（`mincore` 核验 Linux guest 侧 `3115 -> 0` 页已驱逐），无法控制宿主机系统缓存，不能等同于真实物理冷盘 I/O。
+2. **分批缩短单次持锁，不代表前台绝对没有延迟尖刺**：冷页场景下高频连续抢锁测试中，独占锁最长仍等待了 `34.8–68.5 ms`；真实服务端热缓存测试（`45K` 存活项、`3->2` 用时 `91 ms`、`0` 错误）中也出现过一次约 `26 ms` 的请求尖刺（尚未进一步归因）。
+3. 如果同一个 key 持续高频写入（每 `5–20 ms` 一次 `CF.ADD`），当前方案会安全放弃缩容（`no-progress`）。
 
-### 实现验证现状（[PR #1](https://github.com/nagisa-kunhah/kvrocks/pull/1)）
-- **C++ 定向单测**（`*Server*:*Cluster*:*Cuckoo*:*BatchExtractor*:*TaskRunner*`）：**168/168 通过**（含 20 个新单测 + 独立 RSID WAL 边界回归）。
-- **Go 集成测试**：`unit/type/bloom`（含 `txn=yes/no`、`MULTI/EXEC`、带 TTL 主从与 `READONLY`、带 TTL `raw-key-value` slot migration）、`unit/info`、`unit/command` 全部通过。
-- **Lint**：`clang-format`、`git diff --check`、`gofmt`、`go vet`、`golangci-lint`（0 issues）通过（本机无 `clang-tidy` 未跑）。
+### 测试验证情况（[PR #1](https://github.com/nagisa-kunhah/kvrocks/pull/1)）
+- **C++ 定向单测**（`*Server*:*Cluster*:*Cuckoo*:*BatchExtractor*:*TaskRunner*`）：**168/168 通过**（含 20 个新增整理单测及独立 RSID WAL 边界回归）。
+- **Go 集成测试**：`unit/type/bloom`（含 `txn=yes/no`、并发 `MULTI/EXEC`、带 TTL 主从复制与 `READONLY`、带 TTL `raw-key-value` slot 迁移）、`unit/info`、`unit/command` 全部通过。
+- **代码格式与检查**：`clang-format`、`git diff --check`、`gofmt`、`go vet`、`golangci-lint`（0 issues）通过（本机未装 `clang-tidy` 未执行）。
