@@ -819,6 +819,22 @@ class CuckooCompactionManagerServerTest : public TestBase {
     }
   }
 
+  bool driveCronUntilDone(CuckooCompactionManager &mgr, uint64_t token, std::chrono::milliseconds timeout,
+                          redis::CuckooCompactionOutcome *outcome) {
+    auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+      if (auto res = mgr.GetRequestOutcome(token); res.has_value()) {
+        if (outcome) *outcome = *res;
+        return true;
+      }
+      mgr.OnCronTick();
+      if (mgr.WaitForRequest(token, std::chrono::milliseconds(10), outcome)) {
+        return true;
+      }
+    }
+    return mgr.WaitForRequest(token, std::chrono::milliseconds(1), outcome);
+  }
+
   std::unique_ptr<Server> server_;
 };
 
@@ -866,16 +882,10 @@ TEST_F(CuckooCompactionManagerServerTest, ManualEnqueueAndNamespaceIsolationAndQ
   EXPECT_EQ(*out_a, redis::CuckooCompactionOutcome::kCancelled);
   EXPECT_FALSE(mgr.GetRequestOutcome(tok_b).has_value());
 
-  // Unblock runner and trigger cron tick: key_b must complete with kShrunk!
+  // Unblock runner and drive cron ticks until key_b finishes all slices with kShrunk!
   release_barrier.set_value();
-  // Drain runner queue briefly and tick cron until key_b is dispatched.
-  for (int i = 0; i < 20 && !mgr.GetRequestOutcome(tok_b).has_value(); ++i) {
-    mgr.OnCronTick();
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
-
   redis::CuckooCompactionOutcome out_b = redis::CuckooCompactionOutcome::kError;
-  ASSERT_TRUE(mgr.WaitForRequest(tok_b, std::chrono::seconds(5), &out_b));
+  ASSERT_TRUE(driveCronUntilDone(mgr, tok_b, std::chrono::seconds(5), &out_b));
   EXPECT_EQ(out_b, redis::CuckooCompactionOutcome::kShrunk);
 
   // Verify key_b actually shrank to 1 filter while key_a stayed untouched (>= 2 filters).
@@ -915,9 +925,9 @@ TEST_F(CuckooCompactionManagerServerTest, WorkExclusivityGuardSerializesCompacti
     EXPECT_FALSE(mgr.GetRequestOutcome(tok).has_value());
   }
 
-  // Once WorkExclusivityGuard is released, compaction completes promptly.
+  // Once WorkExclusivityGuard is released, drive cron ticks until compaction completes.
   redis::CuckooCompactionOutcome out = redis::CuckooCompactionOutcome::kError;
-  ASSERT_TRUE(mgr.WaitForRequest(tok, std::chrono::seconds(5), &out));
+  ASSERT_TRUE(driveCronUntilDone(mgr, tok, std::chrono::seconds(5), &out));
   EXPECT_EQ(out, redis::CuckooCompactionOutcome::kShrunk);
 
   mgr.Stop();
@@ -955,7 +965,7 @@ TEST_F(CuckooCompactionManagerServerTest, StaleGenerationDoesNotEraseNewGenerati
 
   // Task 1 wakes up, sees stale generation, and must NOT erase Task 2! Task 2 must finish with kShrunk!
   redis::CuckooCompactionOutcome out2 = redis::CuckooCompactionOutcome::kError;
-  ASSERT_TRUE(mgr.WaitForRequest(tok2, std::chrono::seconds(5), &out2));
+  ASSERT_TRUE(driveCronUntilDone(mgr, tok2, std::chrono::seconds(5), &out2));
   EXPECT_EQ(out2, redis::CuckooCompactionOutcome::kShrunk);
 
   mgr.Stop();
@@ -1000,10 +1010,10 @@ TEST_F(CuckooCompactionManagerServerTest, AutoScheduleCoalescingAndCooldownBacko
   EXPECT_TRUE(mgr.MaybeScheduleAfterDelete(kDefaultNamespace, "cd_key", fake_del));
   EXPECT_EQ(mgr.GetStats().pending_count, 1u);
 
-  // Wait past debounce_window_ms and tick cron -> runs and finishes kNoProgress, setting cooldown.
+  // Wait past debounce_window_ms and drive cron ticks -> runs and finishes kNoProgress, setting cooldown.
   std::this_thread::sleep_for(std::chrono::milliseconds(70));
-  mgr.OnCronTick();
   for (int i = 0; i < 100 && mgr.GetStats().no_progress == 0; ++i) {
+    mgr.OnCronTick();
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
   EXPECT_EQ(mgr.GetStats().no_progress, 1u);
@@ -1494,8 +1504,8 @@ TEST_F(CuckooCompactionManagerServerTest, ManualRequestsAreStrictlyBoundedWithAn
 
   redis::CuckooCompactionOutcome out1 = redis::CuckooCompactionOutcome::kError;
   redis::CuckooCompactionOutcome out2 = redis::CuckooCompactionOutcome::kError;
-  ASSERT_TRUE(active_mgr.WaitForRequest(active_tok, std::chrono::seconds(5), &out1));
-  ASSERT_TRUE(active_mgr.WaitForRequest(retrigger_tok, std::chrono::seconds(5), &out2));
+  ASSERT_TRUE(driveCronUntilDone(active_mgr, active_tok, std::chrono::seconds(5), &out1));
+  ASSERT_TRUE(driveCronUntilDone(active_mgr, retrigger_tok, std::chrono::seconds(5), &out2));
   EXPECT_EQ(out1, redis::CuckooCompactionOutcome::kShrunk);
   EXPECT_EQ(out2, redis::CuckooCompactionOutcome::kShrunk);
   EXPECT_EQ(active_mgr.GetStats().retained_tokens, 0u);
@@ -1572,6 +1582,73 @@ TEST_F(CuckooCompactionManagerServerTest, CooldownOrderListStaysBoundedAcrossRet
   auto st_recreated = mgr.GetStats();
   EXPECT_EQ(st_recreated.cooldown_count, 7u);
   EXPECT_EQ(st_recreated.cooldown_order_count, 7u);
+
+  mgr.Stop();
+  runner.Cancel();
+  auto _ = runner.Join();
+}
+
+TEST_F(CuckooCompactionManagerServerTest, CronPacedSingleInFlightPreventsDuplicateDispatch) {
+  TaskRunner runner(/*n_threads=*/1, /*max_queue_size=*/64);
+  ASSERT_TRUE(runner.Start().IsOK());
+
+  CuckooCompactionConfig cfg;
+  cfg.slice_budget.max_slots_per_slice = 4;
+  cfg.slice_budget.max_source_pages_per_slice = 1;
+  cfg.slice_budget.max_kick_steps = 8;
+  CuckooCompactionManager mgr(server_.get(), &runner, cfg);
+
+  std::vector<std::string> live;
+  createShrinkableFilter(kDefaultNamespace, "cron_paced_key", &live);
+
+  uint64_t tok = 0;
+  {
+    // Hold WorkExclusivityGuard to simulate a slice running longer than a 100 ms cron interval.
+    auto excl = server_->WorkExclusivityGuard();
+    ASSERT_TRUE(mgr.EnqueueManual(kDefaultNamespace, "cron_paced_key", &tok).IsOK());
+    EXPECT_TRUE(mgr.GetStats().in_flight);
+
+    // Repeated cron ticks while in_flight == true must never dispatch duplicate slices.
+    for (int i = 0; i < 10; ++i) {
+      mgr.OnCronTick();
+    }
+    auto st = mgr.GetStats();
+    EXPECT_TRUE(st.in_flight);
+    EXPECT_EQ(st.active_count, 1u);
+    EXPECT_EQ(st.slices_executed, 0u);
+  }
+
+  // Wait for slice 1 to finish. Because callbacks do not self-chain, execution must pause after 1 slice.
+  for (int i = 0; i < 200 && mgr.GetStats().in_flight; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  auto st_after_one = mgr.GetStats();
+  EXPECT_FALSE(st_after_one.in_flight);
+  EXPECT_EQ(st_after_one.slices_executed, 1u);
+  EXPECT_EQ(st_after_one.active_count, 1u);
+  EXPECT_FALSE(mgr.GetRequestOutcome(tok).has_value());
+
+  // Driving cron ticks advances one batch per tick until the filter shrinks cleanly.
+  redis::CuckooCompactionOutcome out = redis::CuckooCompactionOutcome::kError;
+  ASSERT_TRUE(driveCronUntilDone(mgr, tok, std::chrono::seconds(5), &out));
+  EXPECT_EQ(out, redis::CuckooCompactionOutcome::kShrunk);
+
+  auto st_final = mgr.GetStats();
+  EXPECT_FALSE(st_final.in_flight);
+  EXPECT_EQ(st_final.active_count, 0u);
+  EXPECT_GT(st_final.slices_executed, 1u);
+
+  redis::CuckooChain cf(storage_.get(), kDefaultNamespace);
+  engine::Context ctx(storage_.get());
+  redis::CuckooFilterInfo info;
+  ASSERT_TRUE(cf.Info(ctx, "cron_paced_key", &info).ok());
+  EXPECT_EQ(info.n_filters, 1);
+  for (const auto &item : live) {
+    bool exists = false;
+    ASSERT_TRUE(cf.Exists(ctx, "cron_paced_key", item, &exists).ok());
+    EXPECT_TRUE(exists);
+  }
 
   mgr.Stop();
   runner.Cancel();

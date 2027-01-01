@@ -22,11 +22,11 @@
 
 #include <algorithm>
 #include <limits>
-#include <thread>
 
 #include "cluster/redis_slot.h"
 #include "common/lock_manager.h"
 #include "common/logging.h"
+#include "common/scope_exit.h"
 #include "common/time_util.h"
 #include "server/server.h"
 #include "storage/redis_metadata.h"
@@ -121,9 +121,33 @@ void CuckooCompactionManager::State::RecordCooldownLocked(const std::string &ns,
   entry.consecutive_failures = failures;
 }
 
-bool CuckooCompactionManager::State::PickNextDueLocked(uint64_t now_ms, uint64_t *task_id, uint64_t *global_gen,
-                                                       uint64_t *ns_gen) {
-  if (stopped.load(std::memory_order_acquire) || active.has_value() || pending.empty()) {
+bool CuckooCompactionManager::State::PickNextSliceLocked(uint64_t now_ms, bool allow_resume_active, uint64_t *task_id,
+                                                         uint64_t *global_gen, uint64_t *ns_gen) {
+  if (stopped.load(std::memory_order_acquire) || in_flight) {
+    return false;
+  }
+
+  // Resume an already-active multi-slice round on the next cron tick.
+  if (active.has_value()) {
+    if (!allow_resume_active) {
+      return false;
+    }
+    if (active->global_gen != global_generation || active->ns_gen != GetNsGenLocked(active->ns)) {
+      stats.cancelled++;
+      RecordTokenOutcomeLocked(active->request_token, redis::CuckooCompactionOutcome::kCancelled);
+      RecordTokenOutcomeLocked(active->next_request_token, redis::CuckooCompactionOutcome::kCancelled);
+      active.reset();
+      cv.notify_all();
+    } else {
+      in_flight = true;
+      *task_id = active->task_id;
+      *global_gen = active->global_gen;
+      *ns_gen = active->ns_gen;
+      return true;
+    }
+  }
+
+  if (pending.empty()) {
     return false;
   }
 
@@ -184,6 +208,7 @@ bool CuckooCompactionManager::State::PickNextDueLocked(uint64_t now_ms, uint64_t
   *global_gen = task.global_gen;
   *ns_gen = task.ns_gen;
   active = std::move(task);
+  in_flight = true;
   return true;
 }
 
@@ -347,7 +372,8 @@ Status CuckooCompactionManager::EnqueueManual(const std::string &ns, const std::
       state->pending.emplace(ns_key, std::move(entry));
     }
 
-    should_dispatch = state->PickNextDueLocked(now_ms, &dispatch_task_id, &dispatch_global_gen, &dispatch_ns_gen);
+    should_dispatch = state->PickNextSliceLocked(now_ms, /*allow_resume_active=*/false, &dispatch_task_id,
+                                                 &dispatch_global_gen, &dispatch_ns_gen);
   }
 
   if (should_dispatch) {
@@ -372,7 +398,7 @@ void CuckooCompactionManager::OnCronTick() {
 
   {
     std::lock_guard<std::mutex> lg(state->mu);
-    should_dispatch = state->PickNextDueLocked(now_ms, &task_id, &global_gen, &ns_gen);
+    should_dispatch = state->PickNextSliceLocked(now_ms, /*allow_resume_active=*/true, &task_id, &global_gen, &ns_gen);
   }
 
   if (should_dispatch) {
@@ -393,6 +419,7 @@ void CuckooCompactionManager::InvalidateAll() {
     state->RecordTokenOutcomeLocked(state->active->next_request_token, redis::CuckooCompactionOutcome::kCancelled);
     state->active.reset();
   }
+  state->in_flight = false;
   for (const auto &[_, entry] : state->pending) {
     state->RecordTokenOutcomeLocked(entry.request_token, redis::CuckooCompactionOutcome::kCancelled);
     state->RecordTokenOutcomeLocked(entry.retrigger_token, redis::CuckooCompactionOutcome::kCancelled);
@@ -415,6 +442,7 @@ void CuckooCompactionManager::InvalidateNamespace(const std::string &ns) {
     state->RecordTokenOutcomeLocked(state->active->request_token, redis::CuckooCompactionOutcome::kCancelled);
     state->RecordTokenOutcomeLocked(state->active->next_request_token, redis::CuckooCompactionOutcome::kCancelled);
     state->active.reset();
+    state->in_flight = false;
   }
   for (auto it = state->pending.begin(); it != state->pending.end();) {
     if (it->second.ns == ns) {
@@ -474,6 +502,7 @@ CuckooCompactionStats CuckooCompactionManager::GetStats() const {
   CuckooCompactionStats copy = state->stats;
   copy.pending_count = state->pending.size();
   copy.active_count = state->active.has_value() ? 1 : 0;
+  copy.in_flight = state->in_flight;
   size_t tokens = 0;
   if (state->active.has_value()) {
     if (state->active->request_token.has_value()) tokens++;
@@ -513,8 +542,6 @@ void CuckooCompactionManager::SetWriteHookForTest(redis::CuckooCompactionWriteHo
 void CuckooCompactionManager::publishSlice(const std::shared_ptr<State> &state, uint64_t task_id, uint64_t global_gen,
                                            uint64_t ns_gen) {
   std::weak_ptr<State> weak_state = state;
-  // Non-blocking TryPublish is mandatory because TaskRunner defaults to a single worker thread;
-  // calling blocking Publish from inside a slice callback would self-deadlock when the queue is full.
   auto s = state->task_runner->TryPublish(
       [weak_state, task_id, global_gen, ns_gen]() { runSlice(weak_state, task_id, global_gen, ns_gen); });
   if (s.IsOK()) return;
@@ -524,6 +551,8 @@ void CuckooCompactionManager::publishSlice(const std::shared_ptr<State> &state, 
       state->active->ns_gen != ns_gen) {
     return;
   }
+
+  state->in_flight = false;
 
   if (state->stopped.load(std::memory_order_acquire)) {
     state->stats.cancelled++;
@@ -554,51 +583,48 @@ void CuckooCompactionManager::publishSlice(const std::shared_ptr<State> &state, 
     entry.resume_cursor = task.cursor;
   }
   state->pending[entry.ns_key] = std::move(entry);
+  state->cv.notify_all();
 }
 
 void CuckooCompactionManager::finishActiveAsCancelled(const std::shared_ptr<State> &state, uint64_t task_id,
                                                       uint64_t global_gen, uint64_t ns_gen) {
-  bool should_dispatch = false;
-  uint64_t next_task_id = 0;
-  uint64_t next_global_gen = 0;
-  uint64_t next_ns_gen = 0;
-
-  {
-    std::lock_guard<std::mutex> lg(state->mu);
-    if (!state->active.has_value() || state->active->task_id != task_id || state->active->global_gen != global_gen ||
-        state->active->ns_gen != ns_gen) {
-      return;
-    }
-
-    state->stats.cancelled++;
-    state->RecordTokenOutcomeLocked(state->active->request_token, redis::CuckooCompactionOutcome::kCancelled);
-    state->RecordTokenOutcomeLocked(state->active->next_request_token, redis::CuckooCompactionOutcome::kCancelled);
-    state->active.reset();
-    state->cv.notify_all();
-
-    if (!state->stopped.load(std::memory_order_acquire) && !state->srv->IsSlave() && !state->srv->IsLoading() &&
-        !state->srv->IsStopped() && !state->srv->storage->IsClosing() && !state->srv->storage->ReachedDBSizeLimit()) {
-      should_dispatch = state->PickNextDueLocked(util::GetTimeStampMS(), &next_task_id, &next_global_gen, &next_ns_gen);
-    }
+  std::lock_guard<std::mutex> lg(state->mu);
+  if (!state->active.has_value() || state->active->task_id != task_id || state->active->global_gen != global_gen ||
+      state->active->ns_gen != ns_gen) {
+    return;
   }
 
-  if (should_dispatch) {
-    publishSlice(state, next_task_id, next_global_gen, next_ns_gen);
-  }
+  state->stats.cancelled++;
+  state->RecordTokenOutcomeLocked(state->active->request_token, redis::CuckooCompactionOutcome::kCancelled);
+  state->RecordTokenOutcomeLocked(state->active->next_request_token, redis::CuckooCompactionOutcome::kCancelled);
+  state->active.reset();
+  state->in_flight = false;
+  state->cv.notify_all();
 }
 
 void CuckooCompactionManager::runSlice(const std::weak_ptr<State> &weak_state, uint64_t task_id, uint64_t global_gen,
                                        uint64_t ns_gen) {
   auto state = weak_state.lock();
-  if (!state || state->stopped.load(std::memory_order_acquire)) return;
+  if (!state) return;
+
+  // Always clear in_flight for this matching slice on every exit path (normal, cancelled, or error)
+  // so subsequent Server::cron() ticks are never permanently blocked.
+  auto in_flight_guard = MakeScopeExit([&]() {
+    std::lock_guard<std::mutex> lg(state->mu);
+    if (state->active.has_value() && state->active->task_id == task_id && state->active->global_gen == global_gen &&
+        state->active->ns_gen == ns_gen) {
+      state->in_flight = false;
+      state->cv.notify_all();
+    }
+  });
+
+  if (state->stopped.load(std::memory_order_acquire)) return;
 
   std::string ns;
   std::string user_key;
   std::string ns_key;
   redis::CuckooCompactionBudget budget;
   redis::CuckooCompactionWriteHook write_hook;
-  uint64_t inter_slice_yield_us = 0;
-  bool yield_thread = true;
 
   {
     std::lock_guard<std::mutex> lg(state->mu);
@@ -613,8 +639,6 @@ void CuckooCompactionManager::runSlice(const std::weak_ptr<State> &weak_state, u
     ns_key = state->active->ns_key;
     budget = state->config.slice_budget;
     write_hook = state->write_hook;
-    inter_slice_yield_us = state->config.inter_slice_yield_us;
-    yield_thread = state->config.yield_thread_between_slices;
   }
 
   Server *srv = state->srv;
@@ -675,13 +699,10 @@ void CuckooCompactionManager::runSlice(const std::weak_ptr<State> &weak_state, u
 
   if (!slice_status.ok()) {
     WARN("[cuckoo-compact] Slice failed for ns={}, key={}: {}", ns, user_key, slice_status.ToString());
+  } else if (slice_result.outcome == redis::CuckooCompactionOutcome::kShrunk) {
+    INFO("[cuckoo-compact] Shrunk filter ns={}, key={}: layers_shrunk={}, remaining_filters={}", ns, user_key,
+         local_cursor.layers_shrunk, slice_result.metadata_n_filters);
   }
-
-  bool republish_same = false;
-  bool dispatch_next = false;
-  uint64_t next_task_id = 0;
-  uint64_t next_global_gen = 0;
-  uint64_t next_ns_gen = 0;
 
   {
     std::lock_guard<std::mutex> lg(state->mu);
@@ -698,80 +719,71 @@ void CuckooCompactionManager::runSlice(const std::weak_ptr<State> &weak_state, u
     state->stats.layers_shrunk += slice_result.layers_shrunk_in_slice;
 
     if (slice_result.outcome == redis::CuckooCompactionOutcome::kInProgress) {
+      // Keep the active cursor in memory and release in_flight; Server::cron() dispatches the next batch.
       state->active->cursor = local_cursor;
-      republish_same = true;
-    } else {
-      uint64_t now_ms = util::GetTimeStampMS();
-      switch (slice_result.outcome) {
-        case redis::CuckooCompactionOutcome::kShrunk:
-          state->stats.shrunk++;
-          if (slice_result.tail_blocked) {
-            state->RecordCooldownLocked(ns, ns_key, now_ms, slice_result.has_metadata,
-                                        slice_result.metadata_num_deleted_items);
-          } else {
-            state->EraseCooldownLocked(ns_key);
-          }
-          break;
-        case redis::CuckooCompactionOutcome::kNoProgress:
-          state->stats.no_progress++;
-          state->RecordCooldownLocked(ns, ns_key, now_ms, slice_result.has_metadata,
-                                      slice_result.metadata_num_deleted_items);
-          break;
-        case redis::CuckooCompactionOutcome::kCancelled:
-          state->stats.cancelled++;
-          break;
-        case redis::CuckooCompactionOutcome::kBudgetExceeded:
-          state->stats.budget_exceeded++;
-          state->RecordCooldownLocked(ns, ns_key, now_ms, slice_result.has_metadata,
-                                      slice_result.metadata_num_deleted_items);
-          break;
-        case redis::CuckooCompactionOutcome::kError:
-          state->stats.error++;
-          state->RecordCooldownLocked(ns, ns_key, now_ms, slice_result.has_metadata,
-                                      slice_result.metadata_num_deleted_items);
-          break;
-        case redis::CuckooCompactionOutcome::kInProgress:
-          break;
-      }
-
-      ActiveTask finished = std::move(*state->active);
-      state->active.reset();
-
-      state->RecordTokenOutcomeLocked(finished.request_token, slice_result.outcome);
-
-      if (finished.retrigger_requested) {
-        if (slice_result.outcome == redis::CuckooCompactionOutcome::kShrunk && !slice_result.tail_blocked) {
-          // Already collapsed all the way to n_filters == 1; satisfy coalesced manual request immediately.
-          state->RecordTokenOutcomeLocked(finished.next_request_token, redis::CuckooCompactionOutcome::kShrunk);
-        } else {
-          PendingEntry retrigger;
-          retrigger.ns = std::move(finished.ns);
-          retrigger.user_key = std::move(finished.user_key);
-          retrigger.ns_key = std::move(finished.ns_key);
-          retrigger.due_time_ms = 0;
-          retrigger.seq = state->next_pending_seq++;
-          retrigger.high_priority = true;
-          retrigger.global_gen = state->global_generation;
-          retrigger.ns_gen = state->GetNsGenLocked(retrigger.ns);
-          retrigger.request_token = finished.next_request_token;
-          state->pending[retrigger.ns_key] = std::move(retrigger);
-        }
-      }
-
+      state->in_flight = false;
       state->cv.notify_all();
-
-      dispatch_next = state->PickNextDueLocked(now_ms, &next_task_id, &next_global_gen, &next_ns_gen);
+      return;
     }
-  }
 
-  if (republish_same) {
-    if (inter_slice_yield_us > 0) {
-      std::this_thread::sleep_for(std::chrono::microseconds(inter_slice_yield_us));
-    } else if (yield_thread) {
-      std::this_thread::yield();
+    uint64_t now_ms = util::GetTimeStampMS();
+    switch (slice_result.outcome) {
+      case redis::CuckooCompactionOutcome::kShrunk:
+        state->stats.shrunk++;
+        if (slice_result.tail_blocked) {
+          state->RecordCooldownLocked(ns, ns_key, now_ms, slice_result.has_metadata,
+                                      slice_result.metadata_num_deleted_items);
+        } else {
+          state->EraseCooldownLocked(ns_key);
+        }
+        break;
+      case redis::CuckooCompactionOutcome::kNoProgress:
+        state->stats.no_progress++;
+        state->RecordCooldownLocked(ns, ns_key, now_ms, slice_result.has_metadata,
+                                    slice_result.metadata_num_deleted_items);
+        break;
+      case redis::CuckooCompactionOutcome::kCancelled:
+        state->stats.cancelled++;
+        break;
+      case redis::CuckooCompactionOutcome::kBudgetExceeded:
+        state->stats.budget_exceeded++;
+        state->RecordCooldownLocked(ns, ns_key, now_ms, slice_result.has_metadata,
+                                    slice_result.metadata_num_deleted_items);
+        break;
+      case redis::CuckooCompactionOutcome::kError:
+        state->stats.error++;
+        state->RecordCooldownLocked(ns, ns_key, now_ms, slice_result.has_metadata,
+                                    slice_result.metadata_num_deleted_items);
+        break;
+      case redis::CuckooCompactionOutcome::kInProgress:
+        break;
     }
-    publishSlice(state, task_id, global_gen, ns_gen);
-  } else if (dispatch_next) {
-    publishSlice(state, next_task_id, next_global_gen, next_ns_gen);
+
+    ActiveTask finished = std::move(*state->active);
+    state->active.reset();
+    state->in_flight = false;
+
+    state->RecordTokenOutcomeLocked(finished.request_token, slice_result.outcome);
+
+    if (finished.retrigger_requested) {
+      if (slice_result.outcome == redis::CuckooCompactionOutcome::kShrunk && !slice_result.tail_blocked) {
+        // Already collapsed all the way to n_filters == 1; satisfy coalesced manual request immediately.
+        state->RecordTokenOutcomeLocked(finished.next_request_token, redis::CuckooCompactionOutcome::kShrunk);
+      } else {
+        PendingEntry retrigger;
+        retrigger.ns = std::move(finished.ns);
+        retrigger.user_key = std::move(finished.user_key);
+        retrigger.ns_key = std::move(finished.ns_key);
+        retrigger.due_time_ms = 0;
+        retrigger.seq = state->next_pending_seq++;
+        retrigger.high_priority = true;
+        retrigger.global_gen = state->global_generation;
+        retrigger.ns_gen = state->GetNsGenLocked(retrigger.ns);
+        retrigger.request_token = finished.next_request_token;
+        state->pending[retrigger.ns_key] = std::move(retrigger);
+      }
+    }
+
+    state->cv.notify_all();
   }
 }

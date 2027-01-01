@@ -1435,17 +1435,6 @@ Server::InfoEntries Server::GetStatsInfo() {
     entries.emplace_back("pubsub_patterns", pubsub_patterns_.size());
   }
 
-  if (cuckoo_compaction_mgr_) {
-    auto cf_stats = cuckoo_compaction_mgr_->GetStats();
-    entries.emplace_back("cuckoo_compaction_shrunk", cf_stats.shrunk);
-    entries.emplace_back("cuckoo_compaction_no_progress", cf_stats.no_progress);
-    entries.emplace_back("cuckoo_compaction_cancelled", cf_stats.cancelled);
-    entries.emplace_back("cuckoo_compaction_error", cf_stats.error);
-    entries.emplace_back("cuckoo_compaction_budget_exceeded", cf_stats.budget_exceeded);
-    entries.emplace_back("cuckoo_compaction_layers_shrunk", cf_stats.layers_shrunk);
-    entries.emplace_back("cuckoo_compaction_items_moved", cf_stats.items_moved);
-  }
-
   return entries;
 }
 

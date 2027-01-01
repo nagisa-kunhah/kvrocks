@@ -22,7 +22,6 @@ package bloom
 import (
 	"context"
 	"fmt"
-	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -174,12 +173,6 @@ func testCuckooCompactionStandalone(t *testing.T, configs util.KvrocksServerConf
 			require.Equal(t, int64(1), rdb.Do(ctx, "cf.del", key, dupItem).Val())
 		}
 		require.Equal(t, int64(0), rdb.Do(ctx, "cf.del", key, dupItem).Val())
-
-		// Diagnostic INFO stats counters should report at least one shrunk compaction.
-		shrunkStr := util.FindInfoEntry(rdb, "cuckoo_compaction_shrunk", "stats")
-		shrunkVal, err := strconv.ParseInt(shrunkStr, 10, 64)
-		require.NoError(t, err)
-		require.GreaterOrEqual(t, shrunkVal, int64(1))
 	})
 
 	t.Run("CF.DEL automatically triggers background compaction without CF.COMPACT", func(t *testing.T) {

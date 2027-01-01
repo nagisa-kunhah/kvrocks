@@ -49,8 +49,6 @@ struct CuckooCompactionConfig {
   size_t max_pending_keys = 4096;
   size_t max_cooldown_entries = 8192;
   size_t max_completed_tokens = 1024;
-  uint64_t inter_slice_yield_us = 0;
-  bool yield_thread_between_slices = true;
 };
 
 struct CuckooCompactionStats {
@@ -66,6 +64,7 @@ struct CuckooCompactionStats {
   uint64_t dropped_pending_full = 0;
   size_t pending_count = 0;
   size_t active_count = 0;
+  bool in_flight = false;
   size_t retained_tokens = 0;
   size_t cooldown_count = 0;
   size_t cooldown_order_count = 0;
@@ -167,6 +166,7 @@ class CuckooCompactionManager {
 
     std::unordered_map<std::string, PendingEntry> pending;
     std::optional<ActiveTask> active;
+    bool in_flight = false;
 
     std::unordered_map<std::string, CooldownEntry> cooldowns;
     std::list<std::string> cooldown_lru;
@@ -181,7 +181,8 @@ class CuckooCompactionManager {
     void EraseCooldownLocked(const std::string &ns_key);
     void RecordCooldownLocked(const std::string &ns, const std::string &ns_key, uint64_t now_ms, bool has_deleted_items,
                               uint64_t num_deleted_items);
-    bool PickNextDueLocked(uint64_t now_ms, uint64_t *task_id, uint64_t *global_gen, uint64_t *ns_gen);
+    bool PickNextSliceLocked(uint64_t now_ms, bool allow_resume_active, uint64_t *task_id, uint64_t *global_gen,
+                             uint64_t *ns_gen);
   };
 
   static void publishSlice(const std::shared_ptr<State> &state, uint64_t task_id, uint64_t global_gen, uint64_t ns_gen);
