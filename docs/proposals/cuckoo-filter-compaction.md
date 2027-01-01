@@ -104,11 +104,15 @@ flowchart LR
 ```mermaid
 sequenceDiagram
   autonumber
-  participant TR as Server::task_runner_
+  participant Cron as Server::cron()
   participant Mgr as CuckooCompactionManager
+  participant TR as Server::task_runner_
   participant L as Server / Storage Locks
   participant RDB as RocksDB
 
+  Cron->>Mgr: OnCronTick() (every 100 ms)
+  Note over Mgr: Under mutex: skip if in_flight == true;<br/>else set in_flight = true and dispatch 1 batch
+  Mgr->>TR: TryPublish(1 batch callback)
   TR->>Mgr: Run one compaction batch
   Mgr->>L: 1. DB ReadLockGuard -> 2. WorkConcurrencyGuard
   Note over Mgr,L: Re-check after locking: task still valid, not closing/loading/slave/over db-size,<br/>and cluster slot still owned & not migrating out
@@ -118,15 +122,13 @@ sequenceDiagram
   opt Reached end of last sub-filter with no stuck slot
     Mgr->>RDB: Refresh snapshot + prefix Seek on last sub-filter
     alt No pages remain in last sub-filter
-      Mgr->>RDB: Write 2: decrement metadata.n_filters (repeat for next sub-filter if > 1)
-    else Concurrent CF.ADD added a page earlier in last sub-filter
+      Mgr->>RDB: Write 2: decrement metadata.n_filters (reset cursor if > 1)
+    else Concurrent CF.ADD wrote an earlier page between batches
       Note over Mgr: Keep n_filters unchanged & stop round
     end
   end
   Mgr->>L: Release locks (key -> work -> db)
-  opt More work remains
-    Mgr->>TR: TryPublish(next batch) [non-blocking; if full, cron retries later]
-  end
+  Mgr->>Mgr: Clear in_flight after task_id check (keep cursor for next cron if more pages remain)
 ```
 
 - **Lock order per batch**: acquire (1) DB read lock (`storage->ReadLockGuard()`, prevents DB close/reset), (2) `WorkConcurrencyGuard` (coordinates with exclusive ops like `MULTI/EXEC`, `FLUSHDB`, and slot switches), and (3) key lock (`LockGuard(ns_key)`, serializes writes on the same key); release in reverse order.
@@ -137,19 +139,22 @@ sequenceDiagram
 ### 3.3 Scheduling & Lifecycle (`CuckooCompactionManager`)
 
 - **Auto-trigger & backoff**: Triggered after `CF.DEL` on masters when `n_filters > 1` and either `size <= 0.95 * capacity(F_0 .. F_{n-2})` or a page in the last sub-filter was just deleted. Repeated deletes within **500 ms** merge into one pending task (capped at `4096` keys). If a round cannot shrink the filter, it backs off (`5 s` up to `60 s`, requiring at least `64` new deletes, tracked in a bounded `8192`-entry LRU).
-- **Non-blocking scheduling**: Reuses `Server::task_runner_` (single worker, bounded queue) via non-blocking **`TryPublish`**. If the queue is full, the saved position goes back into the pending map for `Server::cron()` to retry—avoiding any deadlock from calling blocking `Publish` inside the worker thread.
-- **Safe cancellation**: `FLUSHDB` cancels only tasks in that namespace; `FLUSHALL`, `REPLICAOF`, `Restore`, `Cluster::Reset`, and `Server::Stop` bump a global generation counter so stale tasks exit immediately—without clearing unrelated jobs (`BGSAVE`, `COMPACT`, `DBSIZE SCAN`) from `task_runner_`.
+- **Cron-paced dispatch with single `in_flight` guard**: `Server::cron()` calls `OnCronTick()` every `100 ms`. `CuckooCompactionManager` maintains an `in_flight` flag under its internal mutex so at most **1 batch** runs at a time:
+  1. Before dispatching, `OnCronTick()` checks `in_flight`: if `true`, it returns immediately (so a batch taking >100 ms never triggers a duplicate dispatch); if `false`, it sets `in_flight = true`, records `task_id`, unlocks, and calls non-blocking `task_runner_->TryPublish(...)` for one batch.
+  2. If the queue is full and `TryPublish` fails, `in_flight` resets to `false` immediately and the cursor stays intact for the next `cron` tick.
+  3. On callback exit (via an RAII guard covering all return paths), the manager verifies `task_id` and generation before clearing `in_flight`; if pages remain, the updated cursor stays in memory for the next `cron` tick. Manual `CF.COMPACT` dispatches batch 1 immediately when idle, and subsequent batches follow the same `cron` cadence.
+- **Safe cancellation**: `FLUSHDB` cancels only tasks in that namespace; `FLUSHALL`, `REPLICAOF`, `Restore`, `Cluster::Reset`, and `Server::Stop` bump a global generation counter and clear active state so stale callbacks exit without touching newer tasks—never clearing unrelated jobs (`BGSAVE`, `COMPACT`, `DBSIZE SCAN`) from `task_runner_`.
 
 ---
 
 ## 4. Key Design Choices
 
-| Question | Choice | Why |
+| Question | Choice | Rationale & Alternatives Considered |
 |---|---|---|
 | Add persistent GC/cursor fields to `CuckooChainMetadata`? | **No** | Each batch is already atomic and crash-safe on disk. After a restart, compaction simply scans whatever pages remain in the last sub-filter—no disk format migration or crash-recovery state machine. |
 | Direct insert only, or allow bounded kick-out? | **Direct + up to 8 kick-out steps** | Under default `bucket_size=2`, direct insert alone hit `0%` shrink rate on 2-filter benchmarks (getting stuck on just 10 of 86,301 entries). Allowing 8 kick-out steps added only 20 extra probes and shrank `2->1` / `3->1`. |
-| Change foreground `CF.ADD` to avoid writing to the last sub-filter? | **Not in v1** | Keeps `CF.ADD` untouched and simple. Concurrent writes are safely detected by the in-lock prefix `Seek`; can be evaluated later if hot keys become a practical issue. |
-| Dedicated background thread vs. `Server::task_runner_`? | **Reuse `task_runner_` with `TryPublish`** | No extra thread overhead; best-effort background execution without risking worker-thread deadlock. |
+| Change foreground `CF.ADD` to avoid writing to the last sub-filter? | **Not in v1** | Keeps `CF.ADD` untouched and simple. Concurrent writes landing on already-scanned pages between batches are safely detected by the in-lock prefix `Seek`; can be evaluated later if hot keys become a practical issue. |
+| Background scheduling model? (cron-paced dispatch vs. callback self-chaining vs. dedicated thread vs. running I/O inside `cron`) | **`Server::cron()` paced dispatch to `task_runner_` (max 1 `in_flight`)** | **Alternatives**: (1) **Callback self-chaining (earlier design)**: each batch immediately calls `TryPublish` for the next batch—faster completion, but tight-loops on lock acquisition when idle and adds recursive requeue/queue-full complexity; (2) **Dedicated background thread**: unjustified for a low-frequency feature and adds `Stop`/`Join`/`PrepareRestoreDB` lifecycle sync; (3) **Running RocksDB I/O directly inside `Server::cron()`**: disk stalls can delay `updateCachedTime()` and `CLIENT PAUSE`. Cron-paced single-in-flight dispatch adds zero threads, prevents re-entrancy, keeps `cron` non-blocking, and gives natural 100 ms pacing; the trade-off is longer wall time on very large filters. |
 
 ---
 
@@ -191,3 +196,4 @@ xychart-beta
 - **Targeted C++ tests** (`*Server*:*Cluster*:*Cuckoo*:*BatchExtractor*:*TaskRunner*`): **168/168 passed** (including 20 new compaction tests and an independent RSID WAL boundary test).
 - **Go integration tests**: `unit/type/bloom` (including `txn=yes/no`, concurrent `MULTI/EXEC`, TTL replication + `READONLY`, TTL `raw-key-value` slot migration), `unit/info`, and `unit/command` passed.
 - **Lint**: `clang-format`, `git diff --check`, `gofmt`, `go vet`, and `golangci-lint` (0 issues) passed (`clang-tidy` not installed locally).
+- **Sync note**: PR #1 currently implements the earlier self-chaining dispatch and will be simplified to the cron-paced single-in-flight model (with full test re-run) once this proposal is confirmed.

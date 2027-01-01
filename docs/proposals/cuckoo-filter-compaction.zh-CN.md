@@ -104,12 +104,16 @@ flowchart LR
 ```mermaid
 sequenceDiagram
   autonumber
-  participant TR as Server::task_runner_
+  participant Cron as Server::cron()
   participant Mgr as CuckooCompactionManager
+  participant TR as Server::task_runner_
   participant L as Server / Storage 锁
   participant RDB as RocksDB
 
-  TR->>Mgr: 执行一批搬迁
+  Cron->>Mgr: OnCronTick() (每 100 ms)
+  Note over Mgr: 加锁检查 in_flight：若为 true 直接返回；<br/>否则置 in_flight = true 并派发 1 批
+  Mgr->>TR: TryPublish(1 批搬迁回调)
+  TR->>Mgr: 执行该批搬迁
   Mgr->>L: 1. DB 读锁 -> 2. WorkConcurrencyGuard
   Note over Mgr,L: 拿到锁后再复核：任务未失效、非关闭/加载/从库/超容量，<br/>集群模式下 slot 仍归属本节点且未在迁出
   Mgr->>L: 3. Key 锁 (ns_key)
@@ -118,15 +122,13 @@ sequenceDiagram
   opt 已扫完最后一个子过滤器且没有卡住的指纹
     Mgr->>RDB: 刷新快照 + 对最后一个子过滤器做一次前缀 Seek
     alt 确认没有任何残留页面
-      Mgr->>RDB: 写入 2：metadata.n_filters 减 1（若仍 > 1 继续处理新的最后一个）
-    else 期间并发 CF.ADD 又写入了前面的页
+      Mgr->>RDB: 写入 2：metadata.n_filters 减 1（若仍 > 1 重置游标到新的最后一个）
+    else 两批释放锁的间隙里，前台 CF.ADD 写入了前面的页
       Note over Mgr: 放弃减 n_filters，安全结束本轮
     end
   end
   Mgr->>L: 按逆序解锁（Key 锁 -> Work 锁 -> DB 锁）
-  opt 还有剩余页面没扫完
-    Mgr->>TR: 非阻塞 TryPublish(下一批) [队列满就留给 cron 重试]
-  end
+  Mgr->>Mgr: 核对 task_id 后清零 in_flight（未扫完则保留游标，待下次 cron 派发）
 ```
 
 - **每批按固定顺序获取三把锁**：先拿 DB 读锁（`storage->ReadLockGuard()`，防止数据库被关闭或重置），再拿 `WorkConcurrencyGuard`（与 `MULTI/EXEC`、`FLUSHDB`、slot 切换等独占操作互斥），最后拿当前 key 锁（`LockGuard(ns_key)`，串行化同一 key 的并发写），解锁按逆序释放。
@@ -137,19 +139,22 @@ sequenceDiagram
 ### 3.3 后台调度与取消机制（`CuckooCompactionManager`）
 
 - **自动触发与冷却**：主节点执行 `CF.DEL` 后，若 `n_filters > 1` 且满足 `当前元素数 <= 0.95 * 前面所有子过滤器总容量`，或者刚刚删空了最后一个子过滤器的一页，就登记整理任务。**500 ms** 内的多次删除合并成一次触发（待处理上限 `4096` 个 key）；如果一轮没能缩减，则进入退避冷却（`5s` 起步、最高 `60s`，且需再新增至少 `64` 次删除才重试，冷却表 LRU 上限 `8192` 条）。
-- **不卡死工作线程**：复用 `Server::task_runner_`（单线程有界队列），提交下一批一律用非阻塞的 **`TryPublish`**；队列满时把进度放回待处理表，等 `Server::cron()` 定时再投递，杜绝单线程自己阻塞自己。
-- **精准取消**：`FLUSHDB` 只取消对应 namespace 下的整理任务；`FLUSHALL`、`REPLICAOF`、`Restore`、`Cluster::Reset`、`Server::Stop` 会递增全局版本号让旧任务自动退出，**绝不清空共享的 `task_runner_` 队列**（不影响 `BGSAVE`、`COMPACT`、`DBSIZE SCAN`）。
+- **`cron` 节拍派发与 `in_flight` 上限**：`Server::cron()` 每 `100 ms` 调用 `OnCronTick()`。`CuckooCompactionManager` 在内部互斥锁保护下维护 `in_flight` 标志，全服最多允许 **1 批**在途：
+  1. 派发前检查 `in_flight`：为 `true` 时直接跳过（即使上一批耗时超过 100 ms 也不会重复派发）；为 `false` 时置为 `true` 并记下 `task_id`，解锁后调用非阻塞 `task_runner_->TryPublish(...)` 投递该批。
+  2. 若队列满导致 `TryPublish` 失败，立即将 `in_flight` 改回 `false`，游标原样留给下次 `cron`。
+  3. 本批回调在 `task_runner_` 执行完毕退出前（通过 RAII 守卫覆盖所有返回路径），核对 `task_id` 与版本号匹配后将 `in_flight` 置回 `false`；若当前子过滤器尚未扫完，保留游标供下一次 `cron` 派发下一批。手动 `CF.COMPACT` 在空闲时可直接派发第 1 批，后续批次按同样节拍推进。
+- **精准取消**：`FLUSHDB` 只取消对应 namespace 下的整理任务；`FLUSHALL`、`REPLICAOF`、`Restore`、`Cluster::Reset`、`Server::Stop` 会递增全局版本号并清理当前状态，让旧任务退出时核对版本号不匹配即跳过，**绝不清空共享的 `task_runner_` 队列**（不影响 `BGSAVE`、`COMPACT`、`DBSIZE SCAN`）。
 
 ---
 
 ## 4. 关键设计取舍
 
-| 问题 | 结论 | 原因 |
+| 问题 | 结论 | 原因与备选方案对比 |
 |---|---|---|
 | 要不要在 `CuckooChainMetadata` 里加持久化 GC/游标字段？ | **不加** | 每批 `WriteBatch` 本身就是原子且崩溃安全的；进程重启后从磁盘剩下的页面重扫即可，省去磁盘格式升级和恢复状态机。 |
 | 只找空位直接插，还是允许有限步踢出？ | **先找空位 + 最多 8 步踢出** | 默认 `bucket_size=2` 下只找空位在 2 层测试集里缩容率为 `0%`（86,301 项里卡住 10 项就失败）；加上 8 步踢出仅多 20 次探测就完成了 `2->1` / `3->1`。 |
-| 要不要改前台 `CF.ADD`，让新数据别再写进最后一个子过滤器？ | **第一版不改** | 不侵入 `CF.ADD` 热路径，保持实现简单；并发新写入会被锁内前缀 `Seek` 安全拦住，后续如果高频热 key 成为痛点再单独优化。 |
-| 新开后台线程还是复用 `Server::task_runner_`？ | **复用 + `TryPublish`** | 不增加常驻线程开销，同时靠非阻塞提交避免队列满时自锁。 |
+| 要不要改前台 `CF.ADD`，让新数据别再写进最后一个子过滤器？ | **第一版不改** | 不侵入 `CF.ADD` 热路径，保持实现简单；两批间隙里写回旧页的并发新写入会被锁内前缀 `Seek` 安全拦住，后续如果高频热 key 成为痛点再单独优化。 |
+| 后台调度怎么选？（`cron` 节拍派发 vs 回调自我续投 vs 独立后台线程 vs `cron` 线程直跑） | **`Server::cron()` 节拍派发到 `task_runner_`（最多 1 批在途）** | **备选方案权衡**：① **回调自我续投（旧方案）**：每批跑完立刻 `TryPublish` 下一批，虽然完成快，但队列空时会紧循环连续抢锁，且引入队满回落与递归续投复杂度；② **独立后台线程**：低频能力多占常驻线程，还需同步停机 `Join` 与 `PrepareRestoreDB` 生命周期；③ **`cron` 线程直接做 RocksDB 读写**：遇磁盘抖动会拖慢 `updateCachedTime` 和 `CLIENT PAUSE`。采用 `cron` 节拍 + `in_flight` 单批次上限，零额外线程、不重入、不卡 `cron` 且天然留出 100 ms 间隔；代价是大过滤器总整理时间会随批数拉长。 |
 
 ---
 
@@ -191,3 +196,4 @@ xychart-beta
 - **C++ 定向单测**（`*Server*:*Cluster*:*Cuckoo*:*BatchExtractor*:*TaskRunner*`）：**168/168 通过**（含 20 个新增整理单测及独立 RSID WAL 边界回归）。
 - **Go 集成测试**：`unit/type/bloom`（含 `txn=yes/no`、并发 `MULTI/EXEC`、带 TTL 主从复制与 `READONLY`、带 TTL `raw-key-value` slot 迁移）、`unit/info`、`unit/command` 全部通过。
 - **代码格式与检查**：`clang-format`、`git diff --check`、`gofmt`、`go vet`、`golangci-lint`（0 issues）通过（本机未装 `clang-tidy` 未执行）。
+- **同步说明**：PR #1 当前分支代码采用的是旧版“回调自我续投”调度，待本方案确认后将同步简化为上述 `cron` 节拍单批次模型并重跑全套测试。
