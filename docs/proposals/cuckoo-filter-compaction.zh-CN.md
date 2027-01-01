@@ -32,13 +32,13 @@ flowchart LR
 
 ## 2. 数学原理：为何向下搬迁严格保真
 
-Kvrocks 保证每层桶数 $N_k$ 为 2 的幂且 `expansion` 为 `0` 或 2 的幂，因此对任意旧层 $0 \le i < n$ 恒有 **$N_i \le N_n$ 且 $N_i \mid N_n$**。
+Kvrocks 保证每层桶数 $N_k$ 为 2 的幂且 `expansion` 为 `0` 或 2 的幂，因此对任意旧层 $0 \le i \lt n$ 恒有 **$N_i \le N_n$ 且 $N_i \mid N_n$**。
 
 对于尾层 $F_n$ 中位于桶 $b_n$ 的任意非零指纹 `fp`（无论 $b_n$ 当初是主桶还是备选桶），其在目标层 $F_i$ 的候选桶为：
 
 $$b_{1,i} = b_n \bmod N_i, \qquad b_{2,i} = \bigl(b_{1,i} \oplus (fp \times \text{0x5bd1e995})\bigr) \bmod N_i$$
 
-由于按位异或与 2 的幂低位截断满足交换律，集合 $\{b_{1,i}, b_{2,i}\}$ 与用原始 64-bit 哈希直接算出的候选桶**按位完全一致**：
+由于按位异或与 2 的幂低位截断满足交换律，集合 $\lbrace b_{1,i}, b_{2,i} \rbrace$ 与用原始 64-bit 哈希直接算出的候选桶**按位完全一致**：
 
 ```text
 示例：N_n = 16 (4 bit), N_i = 4 (2 bit), h1 = ...1011 (11), mix(fp) = ...0110 (6)
@@ -47,7 +47,7 @@ $$b_{1,i} = b_n \bmod N_i, \qquad b_{2,i} = \bigl(b_{1,i} \oplus (fp \times \tex
 ```
 
 **三条硬约束**：
-1. **只能向下搬迁**（$N_{\text{target}} \le N_{\text{source}}$）：小层丢失了高位哈希，严禁反向搬到大层。
+1. **只能向下搬迁**（ $N_{\text{target}} \le N_{\text{source}}$ ）：小层丢失了高位哈希，严禁反向搬到大层。
 2. **逐槽搬迁、不去重**：重复指纹 1:1 搬迁，保证 `CF.COUNT` 与逐次 `CF.DEL` 语义完全不变。
 3. **单片原子提交**：目标写入与源槽清零（含全零页自动 `Delete`）在同一个 RocksDB `WriteBatch` 内提交。
 

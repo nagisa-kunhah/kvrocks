@@ -32,13 +32,13 @@ flowchart LR
 
 ## 2. Why Downward Relocation Works Mathematically
 
-Because Kvrocks requires every sub-filter's bucket count $N_k$ to be a power of two and `expansion` to be `0` or a power of two, any older layer $0 \le i < n$ satisfies **$N_i \le N_n$ and $N_i \mid N_n$**.
+Because Kvrocks requires every sub-filter's bucket count $N_k$ to be a power of two and `expansion` to be `0` or a power of two, any older layer $0 \le i \lt n$ satisfies **$N_i \le N_n$ and $N_i \mid N_n$**.
 
 For any non-zero fingerprint `fp` sitting in bucket $b_n$ of tail layer $F_n$ (whether $b_n$ was originally the primary or alternate bucket), its candidate buckets in $F_i$ are:
 
 $$b_{1,i} = b_n \bmod N_i, \qquad b_{2,i} = \bigl(b_{1,i} \oplus (fp \times \text{0x5bd1e995})\bigr) \bmod N_i$$
 
-Because bitwise XOR commutes with power-of-two bitmasking, $\{b_{1,i}, b_{2,i}\}$ is **bit-for-bit identical** to the candidate pair computed from the original 64-bit hash:
+Because bitwise XOR commutes with power-of-two bitmasking, $\lbrace b_{1,i}, b_{2,i} \rbrace$ is **bit-for-bit identical** to the candidate pair computed from the original 64-bit hash:
 
 ```text
 Example: N_n = 16 (4 bits), N_i = 4 (2 bits), h1 = ...1011 (11), mix(fp) = ...0110 (6)
