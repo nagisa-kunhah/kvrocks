@@ -419,14 +419,61 @@ class CommandCFDel : public Commander {
 
   Status Execute(engine::Context &ctx, Server *srv, Connection *conn, std::string *output) override {
     redis::CuckooChain cuckoo_db(srv->storage, conn->GetNamespace());
-    bool deleted = false;
-    auto s = cuckoo_db.Delete(ctx, args_[1], args_[2], &deleted);
+    redis::CuckooDeleteResult delete_result;
+    auto s = cuckoo_db.Delete(ctx, args_[1], args_[2], &delete_result);
 
     if (!s.ok()) {
       return CuckooFilterCommandStatus(s);
     }
 
-    *output = redis::Integer(deleted ? 1 : 0);
+    if (delete_result.deleted) {
+      if (auto *mgr = srv->GetCuckooCompactionManager()) {
+        mgr->MaybeScheduleAfterDelete(conn->GetNamespace(), args_[1], delete_result);
+      }
+    }
+
+    *output = redis::Integer(delete_result.deleted ? 1 : 0);
+    return Status::OK();
+  }
+};
+
+class CommandCFCompact : public Commander {
+ public:
+  Status Parse(const std::vector<std::string> &args) override {
+    // CF.COMPACT key
+    if (args.size() != 2) {
+      return {Status::RedisParseErr, errWrongNumOfArguments};
+    }
+    return Commander::Parse(args);
+  }
+
+  Status Execute(engine::Context &ctx, Server *srv, Connection *conn, std::string *output) override {
+    redis::CuckooChain cuckoo_db(srv->storage, conn->GetNamespace());
+    redis::CuckooFilterInfo info;
+    auto s = cuckoo_db.Info(ctx, args_[1], &info);
+
+    if (s.IsNotFound()) {
+      return {Status::RedisExecErr, "Not found"};
+    }
+    if (!s.ok()) {
+      return CuckooFilterCommandStatus(s);
+    }
+
+    if (info.n_filters <= 1) {
+      *output = redis::SimpleString("OK");
+      return Status::OK();
+    }
+
+    auto *mgr = srv->GetCuckooCompactionManager();
+    if (!mgr) {
+      return {Status::RedisExecErr, "cuckoo compaction manager is unavailable"};
+    }
+    auto enqueue_status = mgr->EnqueueManual(conn->GetNamespace(), args_[1]);
+    if (!enqueue_status.IsOK()) {
+      return {Status::RedisExecErr, enqueue_status.Msg()};
+    }
+
+    *output = redis::SimpleString("OK");
     return Status::OK();
   }
 };
@@ -455,11 +502,13 @@ class CommandCFCount : public Commander {
   }
 };
 
-// Register the CF.RESERVE, CF.ADD, CF.ADDNX, CF.DEL, CF.EXISTS, CF.MEXISTS, CF.INSERT, CF.COUNT, and CF.INFO commands
+// Register the CF.RESERVE, CF.ADD, CF.ADDNX, CF.DEL, CF.COMPACT, CF.EXISTS, CF.MEXISTS, CF.INSERT, CF.COUNT, and
+// CF.INFO commands
 REDIS_REGISTER_COMMANDS(CuckooFilter, MakeCmdAttr<CommandCFReserve>("cf.reserve", -3, "write", 1, 1, 1),
                         MakeCmdAttr<CommandCFAdd>("cf.add", 3, "write", 1, 1, 1),
                         MakeCmdAttr<CommandCFAddNx>("cf.addnx", 3, "write", 1, 1, 1),
                         MakeCmdAttr<CommandCFDel>("cf.del", 3, "write", 1, 1, 1),
+                        MakeCmdAttr<CommandCFCompact>("cf.compact", 2, "write", 1, 1, 1),
                         MakeCmdAttr<CommandCFExists>("cf.exists", 3, "read-only", 1, 1, 1),
                         MakeCmdAttr<CommandCFMExists>("cf.mexists", -3, "read-only", 1, 1, 1),
                         MakeCmdAttr<CommandCFInsert>("cf.insert", -4, "write", 1, 1, 1),
