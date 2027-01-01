@@ -111,7 +111,7 @@ sequenceDiagram
   participant RDB as RocksDB
 
   Cron->>Mgr: OnCronTick() (every 100 ms)
-  Note over Mgr: Under mutex: skip if in_flight == true;<br/>else set in_flight = true and dispatch 1 batch
+  Note over Mgr: Under mutex: skip if in_flight == true,<br/>else set in_flight = true and dispatch 1 batch
   Mgr->>TR: TryPublish(1 batch callback)
   TR->>Mgr: Run one compaction batch
   Mgr->>L: 1. DB ReadLockGuard -> 2. WorkConcurrencyGuard
