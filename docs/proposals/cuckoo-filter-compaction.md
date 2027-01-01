@@ -158,10 +158,10 @@ sequenceDiagram
 
 ---
 
-## 5. Command Interface & Observability
+## 5. New Command
 
 - **`CF.COMPACT <key>`** (`write`, 2 args): returns `ERR Not found` if the key does not exist, `WRONGTYPE` on type mismatch, immediate `OK` if `n_filters <= 1`, or queues a high-priority compaction (skipping debounce and cooldown) and returns `OK` **asynchronously** (accepted, not yet finished).
-- **`CF.INFO` and `INFO stats` stay unchanged**: `CF.INFO` preserves exact 8-field RedisBloom compatibility (successful shrinking is visible via `Number of filters`), and global `INFO stats` stays free of data-type-specific counters. Operational troubleshooting uses structured `INFO` / `WARN` logs, while internal stats and request tokens cover deterministic assertions on all terminal outcomes (including non-shrinking cases, which `CF.INFO` alone cannot distinguish) in C++ unit tests.
+- **Logging**: emits `INFO` / `WARN` logs on shrink completion or errors for operational troubleshooting.
 
 ---
 

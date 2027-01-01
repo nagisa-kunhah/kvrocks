@@ -158,10 +158,10 @@ sequenceDiagram
 
 ---
 
-## 5. 命令接口与可观测性
+## 5. 新增命令
 
 - **`CF.COMPACT <key>`**（写命令，2 个参数）：key 不存在返回 `ERR Not found`，类型不符返回 `WRONGTYPE`，`n_filters <= 1` 直接返回 `OK`；否则跳过防抖和冷却高优先级入队，**异步返回 `OK`**（表示已受理，不代表已跑完）。
-- **`CF.INFO` 与 `INFO stats` 均保持不变**：`CF.INFO` 严格维持 RedisBloom 的 8 个字段（缩容成功可通过其中的 `Number of filters` 观察）；`INFO stats` 保持全局指标简洁，不新增 Cuckoo Filter 私有计数。运维排查依赖结构化 `INFO` / `WARN` 日志；内部统计与请求 token 供 C++ 单元测试精确验证各类终态（未缩容场景单靠 `CF.INFO` 无法区分状态）。
+- **日志**：缩容完成或执行出错时输出 `INFO` / `WARN` 日志，便于运维排查。
 
 ---
 
