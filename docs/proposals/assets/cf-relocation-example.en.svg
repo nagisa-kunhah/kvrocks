@@ -1,0 +1,212 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1152" height="944" viewBox="0 0 1152 944">
+<defs>
+  <marker id="arr-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#059669"/></marker>
+  <marker id="arr-orange" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#D97706"/></marker>
+  <marker id="arr-purple" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#7C3AED"/></marker>
+  <marker id="arr-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/></marker>
+  <filter id="shadow" x="-2%" y="-2%" width="104%" height="106%"><feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0F172A" flood-opacity="0.06"/></filter>
+</defs>
+<g font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, Hiragino Sans GB, Segoe UI, Helvetica Neue, Arial, sans-serif">
+<rect x="0" y="0" width="1152" height="944" rx="14" fill="#FFFFFF"/>
+<text x="32" y="40" font-size="20" font-weight="800" fill="#0F172A">Fingerprint Relocation Walkthrough: Moving fp = 0x0B from Last Sub-Filter F₁ into F₀</text>
+<text x="32" y="64" font-size="12.5" font-weight="500" fill="#475569">Setup: F₀ has 4 buckets (0..3), F₁ has 8 buckets (0..7), bucket_size = 2  |  Item x has H = 10, fp = 11 (0x0B), stored in F₁ Bucket 5</text>
+<rect x="32" y="80" width="1088" height="58" rx="10" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1.3"/>
+<text x="50" y="102" font-size="12.5" font-weight="700" fill="#1E40AF">Compute F₀ candidate buckets using only F₁ bucket (5) and fp (0x0B):</text>
+<text x="50" y="124" font-family="JetBrains Mono, SFMono-Regular, Consolas, Liberation Mono, Menlo, monospace" font-size="12" font-weight="700" fill="#0F172A">b1₀ = 5 % 4 = 1   |   b2₀ = (1 ^ (11 × 0x5bd1e995)) % 4 = (1 ^ 3) % 4 = 2</text>
+<text x="1102" y="124" text-anchor="end" font-size="11.8" font-weight="700" fill="#1D4ED8">Valid in F₀ = {Bucket 1, Bucket 2} (same as H=10 → {2, 1})</text>
+<rect x="32" y="156" width="1088" height="362" rx="12" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.6" filter="url(#shadow)"/>
+<rect x="32" y="156" width="1088" height="40" rx="12" fill="#ECFDF5"/>
+<rect x="32" y="184" width="1088" height="12" fill="#ECFDF5"/>
+<line x1="32" y1="196" x2="1120" y2="196" stroke="#A7F3D0" stroke-width="1.2"/>
+<text x="50" y="181" font-size="14.5" font-weight="800" fill="#065F46">Case A: Candidate Bucket in F₀ Has a Free Slot — Direct Insert (Single Atomic WriteBatch)</text>
+<text x="52" y="218" font-size="12" font-weight="700" fill="#64748B">Before</text>
+<text x="646" y="218" font-size="12" font-weight="700" fill="#059669">After</text>
+<text x="52" y="234" font-size="13" font-weight="700" fill="#1E293B">F₀ (4 buckets, 2 slots each)</text>
+<rect x="52" y="246" width="106" height="56" rx="8" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2"/>
+<text x="105.0" y="262" text-anchor="middle" font-size="11" font-weight="700" fill="#475569">Bucket 0</text>
+<rect x="58" y="270" width="46" height="25" rx="5" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.3"/>
+<text x="81.0" y="286.5" text-anchor="middle" font-family="JetBrains Mono, SFMono-Regular, Consolas, Liberation Mono, Menlo, monospace" font-size="11.5" font-weight="700" fill="#0F172A">0x12</text>
+<rect x="106" y="270" width="46" height="25" rx="5" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.3" stroke-dasharray="3,2"/>
+<text x="129.0" y="286.5" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, Hiragino Sans GB, Segoe UI, Helvetica Neue, Arial, sans-serif" font-size="10.5" font-weight="500" fill="#94A3B8">empty</text>
+<rect x="168" y="246" width="106" height="56" rx="8" fill="#ECFDF5" stroke="#059669" stroke-width="2" stroke-dasharray="5,3"/>
+<text x="221.0" y="262" text-anchor="middle" font-size="11" font-weight="700" fill="#059669">Bucket 1 · free</text>
+<rect x="174" y="270" width="46" height="25" rx="5" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.3"/>
+<text x="197.0" y="286.5" text-anchor="middle" font-family="JetBrains Mono, SFMono-Regular, Consolas, Liberation Mono, Menlo, monospace" font-size="11.5" font-weight="700" fill="#0F172A">0x01</text>
+<rect x="222" y="270" width="46" height="25" rx="5" fill="#D1FAE5" stroke="#059669" stroke-width="1.3"/>
+<text x="245.0" y="286.5" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, Hiragino Sans GB, Segoe UI, Helvetica Neue, Arial, sans-serif" font-size="10.5" font-weight="500" fill="#047857">empty</text>
+<rect x="284" y="246" width="106" height="56" rx="8" fill="#EFF6FF" stroke="#2563EB" stroke-width="2" stroke-dasharray="5,3"/>
+<text x="337.0" y="262" text-anchor="middle" font-size="11" font-weight="700" fill="#2563EB">Bucket 2 · full</text>
+<rect x="290" y="270" width="46" height="25" rx="5" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.3"/>
+<text x="313.0" y="286.5" text-anchor="middle" font-family="JetBrains Mono, SFMono-Regular, Consolas, Liberation Mono, Menlo, monospace" font-size="11.5" font-weight="700" fill="#0F172A">0x33</text>
+<rect x="338" y="270" width="46" height="25" rx="5" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.3"/>
+<text x="361.0" y="286.5" text-anchor="middle" font-family="JetBrains Mono, SFMono-Regular, Consolas, Liberation Mono, Menlo, monospace" font-size="11.5" font-weight="700" fill="#0F172A">0x44</text>
+<rect x="400" y="246" width="106" height="56" rx="8" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2"/>
+<text x="453.0" y="262" text-anchor="middle" font-size="11" font-weight="700" fill="#475569">Bucket 3</text>
+<rect x="406" y="270" width="46" height="25" rx="5" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.3" stroke-dasharray="3,2"/>
+<text x="429.0" y="286.5" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, Hiragino Sans GB, Segoe UI, Helvetica Neue, Arial, sans-serif" font-size="10.5" font-weight="500" fill="#94A3B8">empty</text>
+<rect x="454" y="270" width="46" height="25" rx="5" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.3" stroke-dasharray="3,2"/>
+<text x="477.0" y="286.5" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, Hiragino Sans GB, Segoe UI, Helvetica Neue, Arial, sans-serif" font-size="10.5" font-weight="500" fill="#94A3B8">empty</text>
+<text x="52" y="388" font-size="13" font-weight="700" fill="#1E293B">F₁ (8 buckets, others empty)</text>
+<rect x="52" y="398" width="51" height="46" rx="7" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.1"/>
+<text x="77.5" y="413" text-anchor="middle" font-size="10.5" font-weight="600" fill="#94A3B8">B0</text>
+<text x="77.5" y="432" text-anchor="middle" font-size="11" fill="#CBD5E1">—</text>
+<rect x="109" y="398" width="51" height="46" rx="7" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.1"/>
+<text x="134.5" y="413" text-anchor="middle" font-size="10.5" font-weight="600" fill="#94A3B8">B1</text>
+<text x="134.5" y="432" text-anchor="middle" font-size="11" fill="#CBD5E1">—</text>
+<rect x="166" y="398" width="51" height="46" rx="7" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.1"/>
+<text x="191.5" y="413" text-anchor="middle" font-size="10.5" font-weight="600" fill="#94A3B8">B2</text>
+<text x="191.5" y="432" text-anchor="middle" font-size="11" fill="#CBD5E1">—</text>
+<rect x="223" y="398" width="51" height="46" rx="7" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.1"/>
+<text x="248.5" y="413" text-anchor="middle" font-size="10.5" font-weight="600" fill="#94A3B8">B3</text>
+<text x="248.5" y="432" text-anchor="middle" font-size="11" fill="#CBD5E1">—</text>
+<rect x="280" y="398" width="51" height="46" rx="7" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.1"/>
+<text x="305.5" y="413" text-anchor="middle" font-size="10.5" font-weight="600" fill="#94A3B8">B4</text>
+<text x="305.5" y="432" text-anchor="middle" font-size="11" fill="#CBD5E1">—</text>
+<rect x="337" y="398" width="51" height="46" rx="7" fill="#FEF3C7" stroke="#D97706" stroke-width="2"/>
+<text x="362.5" y="413" text-anchor="middle" font-size="11" font-weight="700" fill="#B45309">B5</text>
+<rect x="342" y="418" width="41" height="21" rx="4" fill="#F59E0B" stroke="#B45309" stroke-width="1"/>
+<text x="362.5" y="432" text-anchor="middle" font-family="JetBrains Mono, SFMono-Regular, Consolas, Liberation Mono, Menlo, monospace" font-size="11.5" font-weight="700" fill="#FFFFFF">0x0B</text>
+<rect x="394" y="398" width="51" height="46" rx="7" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.1"/>
+<text x="419.5" y="413" text-anchor="middle" font-size="10.5" font-weight="600" fill="#94A3B8">B6</text>
+<text x="419.5" y="432" text-anchor="middle" font-size="11" fill="#CBD5E1">—</text>
+<rect x="451" y="398" width="51" height="46" rx="7" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.1"/>
+<text x="476.5" y="413" text-anchor="middle" font-size="10.5" font-weight="600" fill="#94A3B8">B7</text>
+<text x="476.5" y="432" text-anchor="middle" font-size="11" fill="#CBD5E1">—</text>
+<path d="M 362.5 396 C 362.5 342, 245.0 359, 245.0 305" fill="none" stroke="#059669" stroke-width="2.6" marker-end="url(#arr-green)"/>
+<rect x="196" y="332" width="276" height="24" rx="12" fill="#ECFDF5" stroke="#34D399" stroke-width="1.1"/>
+<text x="334" y="348" text-anchor="middle" font-size="11.5" font-weight="700" fill="#065F46">① Write 0x0B into F₀ B1 &amp; clear F₁ B5</text>
+<line x1="534" y1="342" x2="616" y2="342" stroke="#475569" stroke-width="2.5" marker-end="url(#arr-slate)"/>
+<text x="577" y="326" text-anchor="middle" font-size="11.5" font-weight="700" fill="#334155">Single Atomic</text>
+<text x="577" y="360" text-anchor="middle" font-size="11.5" font-weight="700" fill="#334155">WriteBatch</text>
+<text x="646" y="234" font-size="13" font-weight="700" fill="#1E293B">F₀ (4 buckets, 2 slots each)</text>
+<rect x="646" y="246" width="106" height="56" rx="8" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2"/>
+<text x="699.0" y="262" text-anchor="middle" font-size="11" font-weight="700" fill="#475569">Bucket 0</text>
+<rect x="652" y="270" width="46" height="25" rx="5" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.3"/>
+<text x="675.0" y="286.5" text-anchor="middle" font-family="JetBrains Mono, SFMono-Regular, Consolas, Liberation Mono, Menlo, monospace" font-size="11.5" font-weight="700" fill="#0F172A">0x12</text>
+<rect x="700" y="270" width="46" height="25" rx="5" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.3" stroke-dasharray="3,2"/>
+<text x="723.0" y="286.5" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, Hiragino Sans GB, Segoe UI, Helvetica Neue, Arial, sans-serif" font-size="10.5" font-weight="500" fill="#94A3B8">empty</text>
+<rect x="762" y="246" width="106" height="56" rx="8" fill="#ECFDF5" stroke="#059669" stroke-width="2"/>
+<text x="815.0" y="262" text-anchor="middle" font-size="11" font-weight="700" fill="#059669">Bucket 1</text>
+<rect x="768" y="270" width="46" height="25" rx="5" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.3"/>
+<text x="791.0" y="286.5" text-anchor="middle" font-family="JetBrains Mono, SFMono-Regular, Consolas, Liberation Mono, Menlo, monospace" font-size="11.5" font-weight="700" fill="#0F172A">0x01</text>
+<rect x="816" y="270" width="46" height="25" rx="5" fill="#059669" stroke="#047857" stroke-width="1.3"/>
+<text x="839.0" y="286.5" text-anchor="middle" font-family="JetBrains Mono, SFMono-Regular, Consolas, Liberation Mono, Menlo, monospace" font-size="11.5" font-weight="700" fill="#FFFFFF">0x0B</text>
+<text x="815.0" y="317" text-anchor="middle" font-size="10.5" font-weight="600" fill="#059669">0x0B placed!</text>
+<rect x="878" y="246" width="106" height="56" rx="8" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2"/>
+<text x="931.0" y="262" text-anchor="middle" font-size="11" font-weight="700" fill="#475569">Bucket 2</text>
+<rect x="884" y="270" width="46" height="25" rx="5" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.3"/>
+<text x="907.0" y="286.5" text-anchor="middle" font-family="JetBrains Mono, SFMono-Regular, Consolas, Liberation Mono, Menlo, monospace" font-size="11.5" font-weight="700" fill="#0F172A">0x33</text>
+<rect x="932" y="270" width="46" height="25" rx="5" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.3"/>
+<text x="955.0" y="286.5" text-anchor="middle" font-family="JetBrains Mono, SFMono-Regular, Consolas, Liberation Mono, Menlo, monospace" font-size="11.5" font-weight="700" fill="#0F172A">0x44</text>
+<rect x="994" y="246" width="106" height="56" rx="8" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2"/>
+<text x="1047.0" y="262" text-anchor="middle" font-size="11" font-weight="700" fill="#475569">Bucket 3</text>
+<rect x="1000" y="270" width="46" height="25" rx="5" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.3" stroke-dasharray="3,2"/>
+<text x="1023.0" y="286.5" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, Hiragino Sans GB, Segoe UI, Helvetica Neue, Arial, sans-serif" font-size="10.5" font-weight="500" fill="#94A3B8">empty</text>
+<rect x="1048" y="270" width="46" height="25" rx="5" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.3" stroke-dasharray="3,2"/>
+<text x="1071.0" y="286.5" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, Hiragino Sans GB, Segoe UI, Helvetica Neue, Arial, sans-serif" font-size="10.5" font-weight="500" fill="#94A3B8">empty</text>
+<rect x="646" y="388" width="454" height="54" rx="8" fill="#F8FAFC" stroke="#94A3B8" stroke-width="1.5" stroke-dasharray="6,4"/>
+<text x="873.0" y="410" text-anchor="middle" font-size="12.5" font-weight="700" fill="#475569">F₁ Emptied &amp; All-Zero Page Deleted</text>
+<text x="873.0" y="429" text-anchor="middle" font-size="11" font-weight="500" fill="#64748B">Refresh snapshot under locks, prefix Seek empty  →  metadata.n_filters: 2 → 1</text>
+<rect x="52" y="470" width="1048" height="32" rx="8" fill="#F0FDF4" stroke="#BBF7D0" stroke-width="1"/>
+<text x="68" y="491" font-size="12" font-weight="600" fill="#166534">✓ Verified: After compaction, CF.EXISTS(x) only probes F₀ {Bucket 2, Bucket 1} and finds 0x0B in Bucket 1.</text>
+<rect x="32" y="538" width="1088" height="386" rx="12" fill="#FFFFFF" stroke="#C4B5FD" stroke-width="1.6" filter="url(#shadow)"/>
+<rect x="32" y="538" width="1088" height="40" rx="12" fill="#F5F3FF"/>
+<rect x="32" y="566" width="1088" height="12" fill="#F5F3FF"/>
+<line x1="32" y1="578" x2="1120" y2="578" stroke="#C4B5FD" stroke-width="1.2"/>
+<text x="50" y="563" font-size="14.5" font-weight="800" fill="#5B21B6">Case B: Both F₀ Buckets 1 &amp; 2 Are Full — 1-Step Cuckoo Kick-Out (Up to 8 Steps, Rollback on Failure)</text>
+<text x="52" y="600" font-size="12" font-weight="700" fill="#64748B">Before</text>
+<text x="646" y="600" font-size="12" font-weight="700" fill="#6D28D9">After</text>
+<text x="52" y="618" font-size="13" font-weight="700" fill="#1E293B">F₀ (4 buckets, 2 slots each)</text>
+<rect x="52" y="666" width="106" height="56" rx="8" fill="#F5F3FF" stroke="#7C3AED" stroke-width="2" stroke-dasharray="5,3"/>
+<text x="105.0" y="682" text-anchor="middle" font-size="11" font-weight="700" fill="#7C3AED">Bucket 0 · alt</text>
+<rect x="58" y="690" width="46" height="25" rx="5" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.3"/>
+<text x="81.0" y="706.5" text-anchor="middle" font-family="JetBrains Mono, SFMono-Regular, Consolas, Liberation Mono, Menlo, monospace" font-size="11.5" font-weight="700" fill="#0F172A">0x12</text>
+<rect x="106" y="690" width="46" height="25" rx="5" fill="#EDE9FE" stroke="#7C3AED" stroke-width="1.3"/>
+<text x="129.0" y="706.5" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, Hiragino Sans GB, Segoe UI, Helvetica Neue, Arial, sans-serif" font-size="10.5" font-weight="500" fill="#6D28D9">empty</text>
+<rect x="168" y="666" width="106" height="56" rx="8" fill="#FEF2F2" stroke="#DC2626" stroke-width="2" stroke-dasharray="5,3"/>
+<text x="221.0" y="682" text-anchor="middle" font-size="11" font-weight="700" fill="#DC2626">Bucket 1 · full</text>
+<rect x="174" y="690" width="46" height="25" rx="5" fill="#FEE2E2" stroke="#DC2626" stroke-width="1.3"/>
+<text x="197.0" y="706.5" text-anchor="middle" font-family="JetBrains Mono, SFMono-Regular, Consolas, Liberation Mono, Menlo, monospace" font-size="11.5" font-weight="700" fill="#991B1B">0x01</text>
+<rect x="222" y="690" width="46" height="25" rx="5" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.3"/>
+<text x="245.0" y="706.5" text-anchor="middle" font-family="JetBrains Mono, SFMono-Regular, Consolas, Liberation Mono, Menlo, monospace" font-size="11.5" font-weight="700" fill="#0F172A">0x55</text>
+<rect x="284" y="666" width="106" height="56" rx="8" fill="#FEF2F2" stroke="#DC2626" stroke-width="2" stroke-dasharray="5,3"/>
+<text x="337.0" y="682" text-anchor="middle" font-size="11" font-weight="700" fill="#DC2626">Bucket 2 · full</text>
+<rect x="290" y="690" width="46" height="25" rx="5" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.3"/>
+<text x="313.0" y="706.5" text-anchor="middle" font-family="JetBrains Mono, SFMono-Regular, Consolas, Liberation Mono, Menlo, monospace" font-size="11.5" font-weight="700" fill="#0F172A">0x33</text>
+<rect x="338" y="690" width="46" height="25" rx="5" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.3"/>
+<text x="361.0" y="706.5" text-anchor="middle" font-family="JetBrains Mono, SFMono-Regular, Consolas, Liberation Mono, Menlo, monospace" font-size="11.5" font-weight="700" fill="#0F172A">0x44</text>
+<rect x="400" y="666" width="106" height="56" rx="8" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2"/>
+<text x="453.0" y="682" text-anchor="middle" font-size="11" font-weight="700" fill="#475569">Bucket 3</text>
+<rect x="406" y="690" width="46" height="25" rx="5" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.3" stroke-dasharray="3,2"/>
+<text x="429.0" y="706.5" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, Hiragino Sans GB, Segoe UI, Helvetica Neue, Arial, sans-serif" font-size="10.5" font-weight="500" fill="#94A3B8">empty</text>
+<rect x="454" y="690" width="46" height="25" rx="5" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.3" stroke-dasharray="3,2"/>
+<text x="477.0" y="706.5" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, Hiragino Sans GB, Segoe UI, Helvetica Neue, Arial, sans-serif" font-size="10.5" font-weight="500" fill="#94A3B8">empty</text>
+<text x="52" y="798" font-size="13" font-weight="700" fill="#1E293B">F₁ (8 buckets, others empty)</text>
+<rect x="52" y="808" width="51" height="46" rx="7" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.1"/>
+<text x="77.5" y="823" text-anchor="middle" font-size="10.5" font-weight="600" fill="#94A3B8">B0</text>
+<text x="77.5" y="842" text-anchor="middle" font-size="11" fill="#CBD5E1">—</text>
+<rect x="109" y="808" width="51" height="46" rx="7" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.1"/>
+<text x="134.5" y="823" text-anchor="middle" font-size="10.5" font-weight="600" fill="#94A3B8">B1</text>
+<text x="134.5" y="842" text-anchor="middle" font-size="11" fill="#CBD5E1">—</text>
+<rect x="166" y="808" width="51" height="46" rx="7" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.1"/>
+<text x="191.5" y="823" text-anchor="middle" font-size="10.5" font-weight="600" fill="#94A3B8">B2</text>
+<text x="191.5" y="842" text-anchor="middle" font-size="11" fill="#CBD5E1">—</text>
+<rect x="223" y="808" width="51" height="46" rx="7" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.1"/>
+<text x="248.5" y="823" text-anchor="middle" font-size="10.5" font-weight="600" fill="#94A3B8">B3</text>
+<text x="248.5" y="842" text-anchor="middle" font-size="11" fill="#CBD5E1">—</text>
+<rect x="280" y="808" width="51" height="46" rx="7" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.1"/>
+<text x="305.5" y="823" text-anchor="middle" font-size="10.5" font-weight="600" fill="#94A3B8">B4</text>
+<text x="305.5" y="842" text-anchor="middle" font-size="11" fill="#CBD5E1">—</text>
+<rect x="337" y="808" width="51" height="46" rx="7" fill="#FEF3C7" stroke="#D97706" stroke-width="2"/>
+<text x="362.5" y="823" text-anchor="middle" font-size="11" font-weight="700" fill="#B45309">B5</text>
+<rect x="342" y="828" width="41" height="21" rx="4" fill="#F59E0B" stroke="#B45309" stroke-width="1"/>
+<text x="362.5" y="842" text-anchor="middle" font-family="JetBrains Mono, SFMono-Regular, Consolas, Liberation Mono, Menlo, monospace" font-size="11.5" font-weight="700" fill="#FFFFFF">0x0B</text>
+<rect x="394" y="808" width="51" height="46" rx="7" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.1"/>
+<text x="419.5" y="823" text-anchor="middle" font-size="10.5" font-weight="600" fill="#94A3B8">B6</text>
+<text x="419.5" y="842" text-anchor="middle" font-size="11" fill="#CBD5E1">—</text>
+<rect x="451" y="808" width="51" height="46" rx="7" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.1"/>
+<text x="476.5" y="823" text-anchor="middle" font-size="10.5" font-weight="600" fill="#94A3B8">B7</text>
+<text x="476.5" y="842" text-anchor="middle" font-size="11" fill="#CBD5E1">—</text>
+<path d="M 362.5 806 C 362.5 758, 197.0 773, 197.0 725" fill="none" stroke="#D97706" stroke-width="2.5" marker-end="url(#arr-orange)"/>
+<rect x="192" y="746" width="292" height="24" rx="12" fill="#FFFBEB" stroke="#F59E0B" stroke-width="1.1"/>
+<text x="338" y="762" text-anchor="middle" font-size="11.2" font-weight="700" fill="#B45309">① B1 &amp; B2 full → place 0x0B in B1, evict 0x01</text>
+<path d="M 197.0 664 C 197.0 628, 129.0 628, 129.0 662" fill="none" stroke="#7C3AED" stroke-width="2.5" marker-end="url(#arr-purple)"/>
+<rect x="218" y="618" width="320" height="24" rx="12" fill="#F5F3FF" stroke="#A78BFA" stroke-width="1.1"/>
+<text x="378" y="634" text-anchor="middle" font-size="11.2" font-weight="700" fill="#5B21B6">② 0x01 alt = (1 ^ 1) % 4 = 0 → move to B0 free slot</text>
+<line x1="534" y1="746" x2="616" y2="746" stroke="#475569" stroke-width="2.5" marker-end="url(#arr-slate)"/>
+<text x="577" y="730" text-anchor="middle" font-size="11.5" font-weight="700" fill="#334155">1-Step Success</text>
+<text x="577" y="764" text-anchor="middle" font-size="11.5" font-weight="700" fill="#334155">Atomic Commit</text>
+<text x="646" y="654" font-size="13" font-weight="700" fill="#1E293B">F₀ (4 buckets, 2 slots each)</text>
+<rect x="646" y="666" width="106" height="56" rx="8" fill="#F5F3FF" stroke="#7C3AED" stroke-width="2"/>
+<text x="699.0" y="682" text-anchor="middle" font-size="11" font-weight="700" fill="#7C3AED">Bucket 0</text>
+<rect x="652" y="690" width="46" height="25" rx="5" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.3"/>
+<text x="675.0" y="706.5" text-anchor="middle" font-family="JetBrains Mono, SFMono-Regular, Consolas, Liberation Mono, Menlo, monospace" font-size="11.5" font-weight="700" fill="#0F172A">0x12</text>
+<rect x="700" y="690" width="46" height="25" rx="5" fill="#7C3AED" stroke="#5B21B6" stroke-width="1.3"/>
+<text x="723.0" y="706.5" text-anchor="middle" font-family="JetBrains Mono, SFMono-Regular, Consolas, Liberation Mono, Menlo, monospace" font-size="11.5" font-weight="700" fill="#FFFFFF">0x01</text>
+<text x="699.0" y="737" text-anchor="middle" font-size="10.5" font-weight="600" fill="#7C3AED">0x01 moved here</text>
+<rect x="762" y="666" width="106" height="56" rx="8" fill="#ECFDF5" stroke="#059669" stroke-width="2"/>
+<text x="815.0" y="682" text-anchor="middle" font-size="11" font-weight="700" fill="#059669">Bucket 1</text>
+<rect x="768" y="690" width="46" height="25" rx="5" fill="#059669" stroke="#047857" stroke-width="1.3"/>
+<text x="791.0" y="706.5" text-anchor="middle" font-family="JetBrains Mono, SFMono-Regular, Consolas, Liberation Mono, Menlo, monospace" font-size="11.5" font-weight="700" fill="#FFFFFF">0x0B</text>
+<rect x="816" y="690" width="46" height="25" rx="5" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.3"/>
+<text x="839.0" y="706.5" text-anchor="middle" font-family="JetBrains Mono, SFMono-Regular, Consolas, Liberation Mono, Menlo, monospace" font-size="11.5" font-weight="700" fill="#0F172A">0x55</text>
+<text x="815.0" y="737" text-anchor="middle" font-size="10.5" font-weight="600" fill="#059669">0x0B placed!</text>
+<rect x="878" y="666" width="106" height="56" rx="8" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2"/>
+<text x="931.0" y="682" text-anchor="middle" font-size="11" font-weight="700" fill="#475569">Bucket 2</text>
+<rect x="884" y="690" width="46" height="25" rx="5" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.3"/>
+<text x="907.0" y="706.5" text-anchor="middle" font-family="JetBrains Mono, SFMono-Regular, Consolas, Liberation Mono, Menlo, monospace" font-size="11.5" font-weight="700" fill="#0F172A">0x33</text>
+<rect x="932" y="690" width="46" height="25" rx="5" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.3"/>
+<text x="955.0" y="706.5" text-anchor="middle" font-family="JetBrains Mono, SFMono-Regular, Consolas, Liberation Mono, Menlo, monospace" font-size="11.5" font-weight="700" fill="#0F172A">0x44</text>
+<rect x="994" y="666" width="106" height="56" rx="8" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2"/>
+<text x="1047.0" y="682" text-anchor="middle" font-size="11" font-weight="700" fill="#475569">Bucket 3</text>
+<rect x="1000" y="690" width="46" height="25" rx="5" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.3" stroke-dasharray="3,2"/>
+<text x="1023.0" y="706.5" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, Hiragino Sans GB, Segoe UI, Helvetica Neue, Arial, sans-serif" font-size="10.5" font-weight="500" fill="#94A3B8">empty</text>
+<rect x="1048" y="690" width="46" height="25" rx="5" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.3" stroke-dasharray="3,2"/>
+<text x="1071.0" y="706.5" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, Hiragino Sans GB, Segoe UI, Helvetica Neue, Arial, sans-serif" font-size="10.5" font-weight="500" fill="#94A3B8">empty</text>
+<rect x="646" y="800" width="454" height="54" rx="8" fill="#F8FAFC" stroke="#94A3B8" stroke-width="1.5" stroke-dasharray="6,4"/>
+<text x="873.0" y="822" text-anchor="middle" font-size="12.5" font-weight="700" fill="#475569">F₁ Emptied &amp; All-Zero Page Deleted</text>
+<text x="873.0" y="841" text-anchor="middle" font-size="11" font-weight="500" fill="#64748B">Refresh snapshot under locks, prefix Seek empty  →  metadata.n_filters: 2 → 1</text>
+<rect x="52" y="876" width="1048" height="32" rx="8" fill="#F5F3FF" stroke="#DDD6FE" stroke-width="1"/>
+<text x="68" y="897" font-size="12" font-weight="600" fill="#4C1D95">✓ Key takeaway: 0x0B lands in valid Bucket 1 and evicted 0x01 moves to its valid alternate Bucket 0; if 8 steps fail, all tentative edits roll back.</text>
+</g>
+</svg>

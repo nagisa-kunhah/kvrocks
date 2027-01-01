@@ -59,34 +59,12 @@ Suppose `F_0` has **4 buckets** (`0..3`), `F_1` has **8 buckets** (`0..7`), and 
   - Candidate 2: `b2_0 = (1 ^ (11 * 0x5bd1e995)) % 4 = (1 ^ 3) % 4 = 2`
 - Check against original `H = 10` in `F_0`: primary `10 % 4 = 2`, alternate `(2 ^ 3) % 4 = 1` — the exact same pair `{1, 2}` (just swapped).
 
-**Step 3 — Moving `0x0B` into `F_0` (both direct insert and 1-step kick-out)**
+**Step 3 — Moving `0x0B` into `F_0` (visual walkthrough of both cases)**
 
-```text
-Case A: An empty slot is available in F_0 (direct insert)
-  Before:
-    F_0: bucket 0 [0x12, __  ] | bucket 1 [0x01, __  ] | bucket 2 [0x33, 0x44] | bucket 3 [__, __]
-    F_1: ... bucket 5 [0x0B, __] ... (all other buckets empty)
-  Actions (committed atomically in one WriteBatch):
-    1. Check F_0 bucket 1 -> free slot found, write 0x0B
-    2. Clear 0x0B in F_1 bucket 5 -> page becomes all zeros, auto-deleted
-  After:
-    F_0: bucket 0 [0x12, __  ] | bucket 1 [0x01, 0x0B] | bucket 2 [0x33, 0x44] | bucket 3 [__, __]
-    F_1: no pages left -> in-lock snapshot refresh + prefix Seek confirms empty -> n_filters: 2 -> 1
+![Fingerprint relocation example: direct insert and 1-step kick-out](./assets/cf-relocation-example.en.svg)
 
-Case B: Both F_0 buckets 1 and 2 are full (1-step cuckoo kick-out)
-  Before:
-    F_0: bucket 0 [0x12, __  ] | bucket 1 [0x01, 0x55] | bucket 2 [0x33, 0x44] | bucket 3 [__, __]
-    F_1: ... bucket 5 [0x0B, __] ...
-  Actions (committed atomically in one WriteBatch):
-    1. Both bucket 1 and bucket 2 are full -> start bounded kick-out (up to 8 steps):
-    2. Evict 0x01 from bucket 1 and place 0x0B in bucket 1
-    3. Compute 0x01's alternate bucket in F_0: (1 ^ (1 * 0x5bd1e995)) % 4 = (1 ^ 1) % 4 = 0
-    4. Check bucket 0 -> free slot found! Place 0x01 (succeeded in 1 step; rolls back if 8 steps fail)
-    5. Clear F_1 bucket 5 -> delete empty page -> verify empty -> n_filters: 2 -> 1
-  After:
-    F_0: bucket 0 [0x12, 0x01] | bucket 1 [0x0B, 0x55] | bucket 2 [0x33, 0x44] | bucket 3 [__, __]
-    F_1: emptied & removed (n_filters = 1)
-```
+- **Case A (free slot available — direct insert)**: Bucket 1 in `F_0` has an empty slot, so compaction writes `0x0B` there and clears `F_1` bucket 5 (auto-deleting the all-zero page) in one `WriteBatch`, then verifies `F_1` is empty via an in-lock snapshot refresh + prefix `Seek` and decrements `n_filters: 2 -> 1`.
+- **Case B (both buckets 1 and 2 full — 1-step kick-out)**: Compaction places `0x0B` in bucket 1, evicts `0x01`, computes `0x01`'s alternate bucket `(1 ^ (1 * 0x5bd1e995)) % 4 = (1 ^ 1) % 4 = 0`, and places `0x01` in bucket 0's free slot (rolls back cleanly if 8 steps fail), then clears `F_1` bucket 5 and decrements `n_filters`.
 
 **Step 4 — Lookup after compaction**
 - `CF.EXISTS key x` hashes `x` → `H = 10`, `fp = 0x0B`. Since `n_filters == 1`, it only checks `F_0` buckets `{2, 1}` and immediately finds `0x0B` in bucket `1`. Negative lookups now skip `F_1` completely.
