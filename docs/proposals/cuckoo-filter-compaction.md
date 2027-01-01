@@ -40,13 +40,56 @@ For any non-zero fingerprint `fp` stored at bucket $b_n$ in $F_n$ (whether $b_n$
 
 $$b_{1,i} = b_n \bmod N_i, \qquad b_{2,i} = \bigl(b_{1,i} \oplus (fp \times \text{0x5bd1e995})\bigr) \bmod N_i$$
 
-Because bitwise XOR commutes with taking the low bits ($\bmod\ 2^k$), the pair $\lbrace b_{1,i}, b_{2,i} \rbrace$ is **identical** to the two buckets computed directly from the original 64-bit hash:
+Because bitwise XOR commutes with taking the low bits ($\bmod\ 2^k$), the pair $\lbrace b_{1,i}, b_{2,i} \rbrace$ is **identical** to the two buckets computed directly from the original 64-bit hash.
+
+### Worked Example: Tracing One Fingerprint (`fp = 0x0B`) End-to-End
+
+Suppose `F_0` has **4 buckets** (`0..3`), `F_1` has **8 buckets** (`0..7`), and `bucket_size = 2` (2 slots per bucket).
+
+**Step 1 — Before compaction (`x` was stored in `F_1`'s alternate bucket)**
+- Suppose item `x` has 64-bit hash `H = 10` (`0b1010`):
+  - Fingerprint: `fp = 10 % 255 + 1 = 11` (`0x0B`).
+  - Mix value: `11 * 0x5bd1e995 = 0x3f2050967` (low 3 bits = `7`, low 2 bits = `3`).
+- When `F_0` was full, `x` went into `F_1` (8 buckets): primary `10 % 8 = 2`, alternate `(2 ^ 7) % 8 = 5`. Assume bucket `2` was full, so `0x0B` landed in **`F_1` bucket `5`**.
+- Notice: RocksDB only stores `0x0B` inside `F_1` bucket `5`; neither `x` nor `H = 10` is saved.
+
+**Step 2 — Compaction scans `F_1` bucket `5` and computes its two buckets in `F_0` (4 buckets)**
+- Using only `b_1 = 5` and `fp = 11 (0x0B)`:
+  - Candidate 1: `b1_0 = 5 % 4 = 1`
+  - Candidate 2: `b2_0 = (1 ^ (11 * 0x5bd1e995)) % 4 = (1 ^ 3) % 4 = 2`
+- Check against original `H = 10` in `F_0`: primary `10 % 4 = 2`, alternate `(2 ^ 3) % 4 = 1` — the exact same pair `{1, 2}` (just swapped).
+
+**Step 3 — Moving `0x0B` into `F_0` (both direct insert and 1-step kick-out)**
 
 ```text
-Example: F_n has 16 buckets (4 bits), F_i has 4 buckets (2 bits), h1 = ...1011 (11), mix(fp) = ...0110 (6)
-  If fp is in primary bucket:   b_n = 1011₂ -> b1_i = 11₂ (3), b2_i = 11₂^10₂ = 01₂ (1)  => {3, 1}
-  If fp is in alternate bucket: b_n = 1101₂ -> b1_i = 01₂ (1), b2_i = 01₂^10₂ = 11₂ (3)  => {1, 3} (same!)
+Case A: An empty slot is available in F_0 (direct insert)
+  Before:
+    F_0: bucket 0 [0x12, __  ] | bucket 1 [0x01, __  ] | bucket 2 [0x33, 0x44] | bucket 3 [__, __]
+    F_1: ... bucket 5 [0x0B, __] ... (all other buckets empty)
+  Actions (committed atomically in one WriteBatch):
+    1. Check F_0 bucket 1 -> free slot found, write 0x0B
+    2. Clear 0x0B in F_1 bucket 5 -> page becomes all zeros, auto-deleted
+  After:
+    F_0: bucket 0 [0x12, __  ] | bucket 1 [0x01, 0x0B] | bucket 2 [0x33, 0x44] | bucket 3 [__, __]
+    F_1: no pages left -> in-lock snapshot refresh + prefix Seek confirms empty -> n_filters: 2 -> 1
+
+Case B: Both F_0 buckets 1 and 2 are full (1-step cuckoo kick-out)
+  Before:
+    F_0: bucket 0 [0x12, __  ] | bucket 1 [0x01, 0x55] | bucket 2 [0x33, 0x44] | bucket 3 [__, __]
+    F_1: ... bucket 5 [0x0B, __] ...
+  Actions (committed atomically in one WriteBatch):
+    1. Both bucket 1 and bucket 2 are full -> start bounded kick-out (up to 8 steps):
+    2. Evict 0x01 from bucket 1 and place 0x0B in bucket 1
+    3. Compute 0x01's alternate bucket in F_0: (1 ^ (1 * 0x5bd1e995)) % 4 = (1 ^ 1) % 4 = 0
+    4. Check bucket 0 -> free slot found! Place 0x01 (succeeded in 1 step; rolls back if 8 steps fail)
+    5. Clear F_1 bucket 5 -> delete empty page -> verify empty -> n_filters: 2 -> 1
+  After:
+    F_0: bucket 0 [0x12, 0x01] | bucket 1 [0x0B, 0x55] | bucket 2 [0x33, 0x44] | bucket 3 [__, __]
+    F_1: emptied & removed (n_filters = 1)
 ```
+
+**Step 4 — Lookup after compaction**
+- `CF.EXISTS key x` hashes `x` → `H = 10`, `fp = 0x0B`. Since `n_filters == 1`, it only checks `F_0` buckets `{2, 1}` and immediately finds `0x0B` in bucket `1`. Negative lookups now skip `F_1` completely.
 
 **Three rules this requires**:
 1. **Only move to equal or smaller sub-filters** ($N_{\text{target}} \le N_{\text{source}}$): smaller sub-filters only keep fewer low hash bits, so you cannot recover the missing high bits needed to move into a larger sub-filter.
